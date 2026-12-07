@@ -137,6 +137,55 @@ export default defineWorkflow({
   await page.close();
 });
 
+test("a parent cycle drops no ticket from the tree and does not hang Focus", async () => {
+  const path = await stand.makeProject("loop", []);
+  await writeFile(
+    join(path, ".workbay", "workflow.ts"),
+    `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({
+  source: memory([
+    { id: "1", title: "Self", labels: [], parent: "1" },
+    { id: "2", title: "A", labels: [], parent: "3" },
+    { id: "3", title: "B", labels: [], parent: "2" },
+    { id: "4", title: "D", labels: [], parent: "2" },
+  ]),
+  stateOf: () => "needs-triage",
+  transition: () => {},
+  stages: { "needs-triage": { actions: { triage: { label: "Triage", kind: "pty", prompt: "Triage {{TICKET}}" } } } },
+});
+`,
+  );
+  await stand.addProject(path);
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="loop"]');
+  await section.locator('.node[data-id="4"]').waitFor();
+  assert.deepEqual((await ids(section.locator(".node"))).sort(), ["1", "2", "3", "4"]);
+
+  assert.equal((await fetch(`${stand.daemon.url}/api/projects/loop/tickets/2/actions/triage`, { method: "POST" })).status, 201);
+  await section.locator('.node[data-id="2"] .pill.substate').waitFor({ timeout: 3000 });
+  assert.deepEqual((await ids(section.locator(".node"))).sort(), ["1", "2", "3", "4"]);
+
+  await page.locator("#focus").click();
+  await section.locator('.node[data-id="2"]:not(.dim)').waitFor({ timeout: 3000 });
+  assert.equal(await section.locator('.node[data-id="1"]').evaluate((node) => node.classList.contains("dim")), true);
+  await page.close();
+});
+
+test("a collapsed ticket hides its grandchildren too", async () => {
+  await stand.addProject(
+    await stand.makeProject("psi", [ticket("1", "Root"), { ...ticket("2", "Child"), parent: "1" }, { ...ticket("3", "Grandchild"), parent: "2" }]),
+  );
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="psi"]');
+  await section.locator('.node[data-id="3"]').waitFor();
+
+  await section.locator('.node[data-id="1"] .tog').click();
+  assert.deepEqual(await ids(section.locator(".node")), ["1"]);
+  await page.close();
+});
+
 test("the action bar shows only under the selected card, and hover moves no row", async () => {
   await stand.addProject(
     await stand.makeProject("upsilon", [ticket("1", "First", ["stage:ready-for-agent"]), ticket("2", "Second"), ticket("3", "Third")]),
