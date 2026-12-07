@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { watch, type FSWatcher, type WatchListener } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
 import { startDaemon, type TicketView } from "../src/daemon.ts";
 import { listProjects } from "../src/registry.ts";
-import { startStand, ticket, type Stand } from "./stand.ts";
+import { makeHome, makeProject, setTickets, startStand, ticket, type Stand } from "./stand.ts";
 
 let stand: Stand;
 before(async () => (stand = await startStand()));
@@ -304,4 +305,33 @@ test("an unknown action is a 404 and leaves the ticket where it was", async () =
   const response = await fetch(`${stand.daemon.url}/api/projects/omicron/tickets/1/actions/nope`, { method: "POST" });
 
   assert.equal(response.status, 404);
+});
+
+test("a workflow watcher error stops the hot reload of its project only", async () => {
+  const watchers = new Map<string, FSWatcher>();
+  const watchSpy: typeof watch = ((path: string, listener: WatchListener<string>) => {
+    const watcher = watch(path, listener);
+    watchers.set(path, watcher);
+    return watcher;
+  }) as typeof watch;
+  const daemon = await startDaemon({ home: await makeHome(), pollMs: 50, watch: watchSpy });
+  try {
+    const failing = await makeProject("iota", [ticket("1", "Iota work")]);
+    const healthy = await makeProject("kappa", [ticket("2", "Kappa work")]);
+    for (const path of [failing, healthy]) {
+      await fetch(`${daemon.url}/api/projects`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ path }) });
+    }
+
+    watchers.get(join(failing, ".workbay"))!.emit("error", new Error("EPERM: watch lost"));
+
+    const projects = async () => (await (await fetch(`${daemon.url}/api/projects`)).json()) as View[];
+    const iota = await until(async () => (await projects()).find((p) => p.name === "iota"), (view) => view?.configError !== undefined);
+    assert.match(iota?.configError ?? "", /EPERM: watch lost/);
+    await setTickets(healthy, [ticket("2", "Kappa work"), ticket("3", "More kappa")]);
+    const kappa = await until(async () => (await projects()).find((p) => p.name === "kappa"), (view) => view?.tickets.length === 2);
+    assert.deepEqual(kappa?.tickets.map((t) => t.title), ["Kappa work", "More kappa"]);
+    assert.equal(kappa?.configError, undefined);
+  } finally {
+    await daemon.close();
+  }
 });
