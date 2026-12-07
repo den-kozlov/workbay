@@ -68,6 +68,7 @@ button:hover{border-color:var(--accent)}
 .side .tabs button{border:none;border-radius:0;padding:4px 6px}
 .inbox h3{font-size:12px;margin:8px 0 4px;display:flex;gap:6px;align-items:center}
 .inbox .item{display:block;width:100%;text-align:left;margin-bottom:4px;padding:4px 8px}
+.inbox .row{display:flex;gap:4px;align-items:flex-start}.inbox .row .item{flex:1}.inbox .row .dismiss{font-size:11px;padding:2px 6px}
 .inbox .item .what{font:12px var(--mono);color:var(--muted)}
 .inbox .item.waiting .what{color:var(--wait);font-weight:600}.inbox .item.failure .what{color:var(--bad)}
 .inbox .card{border:1px solid var(--line,#ccc);border-radius:4px;padding:6px 8px;margin-bottom:6px;font-size:12px}
@@ -366,7 +367,16 @@ function drawInbox() {
         draw();
         root.querySelector('section[data-project="' + CSS.escape(project) + '"] .node[data-id="' + CSS.escape(item.ticket) + '"]')?.scrollIntoView({ block: "nearest" });
       });
-      section.append(button);
+      if (item.kind !== "failure" && item.kind !== "follow-up") {
+        section.append(button);
+        continue;
+      }
+      // A sibling of the item, so its click neither opens the session nor selects the ticket; the inbox-changed broadcast redraws.
+      const dismiss = el("button", "dismiss", "Dismiss");
+      dismiss.addEventListener("click", () => fetch("/api/inbox/" + encodeURIComponent(item.id) + "/dismiss", { method: "POST" }));
+      const row = el("div", "row");
+      row.append(button, dismiss);
+      section.append(row);
     }
     inboxPanel.append(section);
   }

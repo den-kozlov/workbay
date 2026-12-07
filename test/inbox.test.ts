@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { promisify } from "node:util";
 import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
@@ -49,6 +50,7 @@ const tickets: TicketInput[] = [
 let daemon: Daemon;
 let repo: string;
 let other: string;
+let home: string;
 const adapter = new FakeAdapter();
 
 before(async () => {
@@ -62,7 +64,8 @@ before(async () => {
   await git(repo, "commit", "-q", "-m", "init");
   other = await makeProject("kappa", [ticket("1", "Chat"), { ...ticket("2", "Later"), body: "Follow-up of #1." }]);
   await writeFile(join(other, ".workbay", "workflow.ts"), workflowSource(`priority: (item) => (item.kind === "follow-up" ? 10 : 0),`));
-  daemon = await startDaemon({ home: await makeHome(), pollMs: 50, adapter, runner: new FailingRunner() });
+  home = await makeHome();
+  daemon = await startDaemon({ home, pollMs: 50, adapter, runner: new FailingRunner() });
   for (const path of [repo, other]) await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path }) });
 });
 after(() => daemon.close());
@@ -144,4 +147,40 @@ test("a session's API error is a failure in the inbox until the operator submits
   assert.equal((await fetch(`${daemon.url}/api/sessions/${session!.id}/resume`, { method: "POST" })).status, 409);
   await hook(session!.id, "UserPromptSubmit");
   assert.deepEqual(await itemsOf("kappa"), ["follow-up #2"]);
+});
+
+async function restart(): Promise<void> {
+  await daemon.close();
+  daemon = await startDaemon({ home, pollMs: 50, adapter, runner: new FailingRunner() });
+}
+
+test("failures and dismissed follow-ups survive a restart; a new run or a dismiss clears a failure for good", async () => {
+  const before = (await inbox()).find((section) => section.project === "iota")!.items.find((item) => item.kind === "failure")!;
+  // Ticket 2's run was running when the daemon died: close() records no end for it, so the test puts one in.
+  const db = new DatabaseSync(join(repo, ".workbay", "state", "workbay.db"));
+  db.prepare("INSERT INTO runs (id, project, ticket, mode, role, status, started_at) VALUES ('orphan', 'iota', '2', 'sdk', 'implementer', 'running', ?)").run(new Date().toISOString());
+  db.close();
+  const followUp = (await inbox()).find((section) => section.project === "kappa")!.items.find((item) => item.kind === "follow-up")!;
+  assert.equal((await fetch(`${daemon.url}/api/inbox/${encodeURIComponent(followUp.id)}/dismiss`, { method: "POST" })).status, 200);
+
+  // The chats end before the restart; a session the daemon dies with would be a failure too.
+  for (const pty of adapter.ptys) pty.exit(0);
+  await restart();
+  await until(async () => (await itemsOf("iota")).length === 2, "the failures after the restart");
+  const items = (await inbox()).find((section) => section.project === "iota")!.items;
+  assert.deepEqual(items.map((item) => `${item.kind} #${item.ticket}`), ["failure #1", "failure #2"]);
+  assert.deepEqual([items[0]!.id, items[0]!.reason], [before.id, before.reason]);
+  assert.equal(items[1]!.reason, "the daemon stopped");
+  assert.deepEqual(await itemsOf("kappa"), []);
+
+  assert.equal((await fetch(`${daemon.url}/api/inbox/${encodeURIComponent(items[1]!.id)}/dismiss`, { method: "POST" })).status, 200);
+  assert.equal((await fetch(`${daemon.url}/api/inbox/failure:nope/dismiss`, { method: "POST" })).status, 404);
+  await startRun("1");
+  // Ticket 1's new run fails too: the old failure goes, the new one stands.
+  await until(async () => (await inbox()).find((section) => section.project === "iota")?.items[0]?.id !== before.id, "the new run");
+  await restart();
+  await until(async () => (await itemsOf("iota")).length === 1, "the inbox after the restart");
+  const [left] = (await inbox()).find((section) => section.project === "iota")!.items;
+  assert.equal(left!.ticket, "1");
+  assert.notEqual(left!.id, before.id);
 });

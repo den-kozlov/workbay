@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { chromium, type Browser, type Locator } from "playwright";
+import { RunStore } from "../src/runs.ts";
 import { startStand, ticket, type Stand } from "./stand.ts";
 
 let stand: Stand;
@@ -332,4 +333,43 @@ test("the Inbox tab lists items by project with their ticket; a click on a ticke
 
   await item.click();
   await page.locator('section[data-project="rho"] .node.sel[data-id="2"]').waitFor();
+});
+
+test("the Inbox tab dismisses a failure or a follow-up without opening or selecting its ticket", async () => {
+  const path = await stand.makeProject("inbx", [ticket("1", "Broken"), { ...ticket("2", "Leftover"), body: "Follow-up of #1." }, ticket("3", "Chat")]);
+  const store = new RunStore(path);
+  store.start({ id: "r1", project: "inbx", ticket: "1", role: "implementer", status: "running", startedAt: new Date().toISOString() });
+  store.update("r1", { status: "failed", ended_at: new Date().toISOString(), error: "boom" });
+  store.close();
+  await writeFile(
+    join(path, ".workbay", "workflow.ts"),
+    `import { readFileSync } from "node:fs";
+import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({
+  source: memory(() => JSON.parse(readFileSync(new URL("./tickets.json", import.meta.url), "utf8"))),
+  stateOf: () => "needs-triage",
+  stages: { "needs-triage": { actions: { triage: { label: "Triage", kind: "pty" } } } },
+});
+`,
+  );
+  await stand.addProject(path);
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('#inbox section[data-inbox="inbx"]');
+  await section.locator(".item.follow-up").waitFor();
+  await page.locator('section[data-project="inbx"] .node[data-id="3"]').waitFor();
+  const started = await fetch(`${stand.daemon.url}/api/projects/inbx/tickets/3/actions/triage`, { method: "POST" });
+  assert.equal(started.status, 201, await started.clone().text());
+  const session = (await started.json()) as { id: string };
+  await fetch(`${stand.daemon.url}/api/hooks`, { method: "POST", body: JSON.stringify({ session_id: session.id, hook_event_name: "Stop" }) });
+  await section.locator(".item.waiting").waitFor();
+  assert.equal(await section.locator(".item.waiting + .dismiss").count(), 0);
+
+  await section.locator(".item.failure + .dismiss").click();
+  await section.locator(".item.failure").waitFor({ state: "detached" });
+  await section.locator(".item.follow-up + .dismiss").click();
+  await section.locator(".item.follow-up").waitFor({ state: "detached" });
+  assert.equal(await page.locator('section[data-project="inbx"] .node.sel').count(), 0);
+  assert.equal(page.context().pages().length, 1);
+  await page.close();
 });

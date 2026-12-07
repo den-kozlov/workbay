@@ -160,8 +160,6 @@ interface ProjectState {
   abort?: AbortController;
   /** What the last failed preflight found. */
   problems?: string[];
-  /** Failed runs and sessions by inbox item id, until a new run, a resume or the operator clears them. */
-  failures: Map<string, Failure>;
   /** The open question of each ticket, by ticket id, until the operator answers it; SQLite keeps the dialog. */
   questions: Map<string, Question & { since: string }>;
   /** The flags of each ticket's last flagged run, by ticket id, until the operator dismisses them. */
@@ -171,9 +169,6 @@ interface ProjectState {
   /** The implementer runs of a ticket when the operator dismissed its loop; fix runs count from there. */
   loopBase: Map<string, number>;
 }
-
-/** An inbox item of a failure, before the daemon adds the ticket's title and blocking count. */
-type Failure = Pick<InboxItem, "id" | "ticket" | "reason" | "since" | "url">;
 
 export type StopMode = "soft" | "hard";
 
@@ -341,7 +336,6 @@ export async function startDaemon(options: {
   /** Ends the executors' waits on close and on a stop. */
   const wakers = new Set<() => void>();
   /** Follow-up items the operator cleared from the inbox. */
-  const dismissed = new Set<string>();
   let closed = false;
   /** The last reading of the plan windows, for the header. */
   let limitWindows: LimitWindows | undefined;
@@ -520,8 +514,8 @@ export async function startDaemon(options: {
     };
     const store = storeOf(state);
     store.start(view);
-    // A new run is the answer to the ticket's last failure.
-    for (const [id, failure] of state.failures) if (failure.ticket === ticket) state.failures.delete(id);
+    // A new run is the answer to the ticket's last failure: the store leaves those failures out of the inbox.
+    broadcast({ type: "inbox-changed" });
     const publish = (event: RunEvent) => {
       store.record(event);
       if (event.type === "phase") view.phase = event.phase;
@@ -822,7 +816,7 @@ export async function startDaemon(options: {
     view.error = error;
     view.waiting = true;
     session.store.update(view.id, { error });
-    addFailure(projectNamed(view.project), { id: `failure:${view.id}`, ticket: view.ticket, reason: error, since: new Date().toISOString(), url: view.url });
+    broadcast({ type: "inbox-changed" });
     broadcast({ type: "session-changed", session: view.id });
   }
 
@@ -837,11 +831,6 @@ export async function startDaemon(options: {
   function dropFailure({ view, store }: Session): void {
     delete view.error;
     store.reopen(view.id);
-    if (projectNamed(view.project).failures.delete(`failure:${view.id}`)) broadcast({ type: "inbox-changed" });
-  }
-
-  function addFailure(state: ProjectState, failure: Failure): void {
-    state.failures.set(failure.id, failure);
     broadcast({ type: "inbox-changed" });
   }
 
@@ -877,14 +866,19 @@ export async function startDaemon(options: {
     for (const [ticket, { since, ...question }] of state.questions) {
       items.push({ ...withTicket({ id: `question:${project}:${ticket}`, kind: "question", ticket, reason: question.question, since }), question, parents: parentsOf(ticket) });
     }
-    for (const failure of state.failures.values()) items.push(withTicket({ kind: "failure", ...failure }));
+    // A project without a database yet has no failures and no dismissals; reading the inbox does not create one.
+    const store = state.store ?? (existsSync(databaseOf(state.project.path)) ? storeOf(state) : undefined);
+    for (const failed of store?.failures() ?? []) {
+      const url = failed.mode === "pty" ? `/sessions/${failed.id}` : undefined;
+      items.push(withTicket({ id: `failure:${failed.id}`, kind: "failure", ticket: failed.ticket, reason: failed.error, since: failed.since, ...(url === undefined ? {} : { url }) }));
+    }
     for (const [ticket, { fixRuns, since }] of state.looping) {
       items.push(withTicket({ id: `loop:${project}:${ticket}`, kind: "loop", ticket, reason: `${fixRuns} fix runs; the executor leaves it to you`, since }));
     }
     for (const [ticket, { flags, since }] of state.flagged) items.push(withTicket({ id: `flag:${project}:${ticket}`, kind: "flag", ticket, reason: flags.join("; "), since }));
     for (const view of state.view.tickets) {
       const id = `follow-up:${project}:${view.id}`;
-      if (view.followUpOf === undefined || view.state !== "open" || dismissed.has(id)) continue;
+      if (view.followUpOf === undefined || view.state !== "open" || store?.isDismissed(id) === true) continue;
       items.push(withTicket({ id, kind: "follow-up", ticket: view.id, reason: `follow-up of #${view.followUpOf}`, since: view.updatedAt }));
     }
     // A workflow that fails to load still has an inbox, in the default order.
@@ -936,18 +930,23 @@ export async function startDaemon(options: {
     await refresh(state);
   }
 
+  /** The project whose inbox lists the failure item. */
+  function projectOfFailure(id: string): ProjectState | undefined {
+    return [...projects.values()].find((state) => state.store?.failures().some((failed) => `failure:${failed.id}` === id) === true);
+  }
+
   /** The operator cleared a failure, a flag, a loop (its ticket goes back to the executor) or a follow-up; a waiting session clears only when it gets input. */
   async function dismiss(id: string): Promise<void> {
-    const failed = [...projects.values()].find((state) => state.failures.has(id));
     const [kind, project, ticket] = id.split(":");
     const state = [...projects.values()].find((candidate) => candidate.project.name === project);
-    if (failed !== undefined) failed.failures.delete(id);
+    const failed = kind === "failure" ? projectOfFailure(id) : undefined;
+    if (failed !== undefined) storeOf(failed).dismiss(id, new Date().toISOString());
     else if (kind === "flag" && ticket !== undefined && state?.flagged.delete(ticket) === true) await refresh(state);
     else if (kind === "loop" && ticket !== undefined && state?.looping.has(ticket) === true) {
       // The loop goes back to the executor; the next maxFixRuns fix runs count from here.
       state.loopBase.set(ticket, (state.loopBase.get(ticket) ?? 0) + state.looping.get(ticket)!.fixRuns);
       state.looping.delete(ticket);
-    } else if (id.startsWith("follow-up:")) dismissed.add(id);
+    } else if (kind === "follow-up" && state !== undefined) storeOf(state).dismiss(id, new Date().toISOString());
     else throw new HttpError(404, `no item ${id} to dismiss`);
     broadcast({ type: "inbox-changed" });
   }
@@ -1131,7 +1130,7 @@ export async function startDaemon(options: {
       }
       const endedAt = new Date().toISOString();
       store.update(run, { status: "failed", ended_at: endedAt, error: message });
-      addFailure(state, { id: `failure:${run}`, ticket: view.ticket, reason: message, since: endedAt });
+      broadcast({ type: "inbox-changed" });
       publish({ type: "run-end", run, status: "failed", error: message });
       return {};
     }
@@ -1222,7 +1221,6 @@ export async function startDaemon(options: {
       polled: false,
       stages: {},
       settled: new Set(),
-      failures: new Map(),
       questions: new Map(),
       flagged: new Map(),
       looping: new Map(),

@@ -48,6 +48,15 @@ export interface SessionRow {
   cwd: string | null;
 }
 
+/** A run or session that failed, as the inbox shows it. */
+export interface FailedRun {
+  id: string;
+  ticket: string;
+  mode: "sdk" | "pty";
+  error: string;
+  since: string;
+}
+
 /** A question an AFK run asked, open until the operator answers it. */
 export interface AskedQuestion extends Question {
   ticket: string;
@@ -94,6 +103,7 @@ export class RunStore {
         seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run TEXT, asked_at TEXT NOT NULL, question TEXT NOT NULL,
         answer TEXT, route TEXT, answered_at TEXT, briefed INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS dismissed (item TEXT PRIMARY KEY, at TEXT NOT NULL);
     `);
     // A database made before sessions has no log column, one made before resume no cwd, one before verification no verification.
     const columns = this.db.prepare("SELECT name FROM pragma_table_info('runs')").all() as { name: string }[];
@@ -169,6 +179,31 @@ export class RunStore {
       .prepare("SELECT verification FROM runs WHERE ticket = ? AND verification IS NOT NULL ORDER BY started_at DESC LIMIT 1")
       .get(ticket) as { verification: string } | undefined;
     return row === undefined ? undefined : (JSON.parse(row.verification) as ReportItem[]);
+  }
+
+  /**
+   * The runs and sessions that failed with an error, oldest first, but those a later implementer run on the ticket answers
+   * and those the operator dismissed. A session whose turn failed stays running with its error.
+   */
+  failures(): FailedRun[] {
+    return this.db
+      .prepare(
+        `SELECT f.id, f.ticket, f.mode, f.error, COALESCE(f.ended_at, f.started_at) AS since FROM runs f
+         WHERE f.error IS NOT NULL AND f.status IN ('failed', 'running')
+           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.ticket = f.ticket AND r.mode = 'sdk' AND r.role = 'implementer' AND r.started_at > f.started_at)
+           AND NOT EXISTS (SELECT 1 FROM dismissed d WHERE d.item = 'failure:' || f.id)
+         ORDER BY f.started_at`,
+      )
+      .all() as unknown as FailedRun[];
+  }
+
+  /** The operator dismissed an inbox item; it stays out of the inbox. */
+  dismiss(item: string, at: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO dismissed (item, at) VALUES (?, ?)").run(item, at);
+  }
+
+  isDismissed(item: string): boolean {
+    return this.db.prepare("SELECT 1 FROM dismissed WHERE item = ?").get(item) !== undefined;
   }
 
   /** A resumed session runs again under its own row. */
