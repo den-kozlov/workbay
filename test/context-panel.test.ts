@@ -96,3 +96,24 @@ test("a new comment in the tracker appears in the panel; a stage button and the 
   await panel.locator(".comment").filter({ hasText: "From the panel" }).waitFor();
   await page.close();
 });
+
+test("the comment field keeps its focus and text while events redraw the panel", async () => {
+  const page = await browser.newPage();
+  await page.goto(`${daemon.url}${session.url}`);
+  const panel = page.locator("#context");
+  await panel.locator(".title").waitFor();
+  const field = panel.locator("textarea");
+  await field.click();
+  const hook = (body: object) => fetch(`${daemon.url}/api/hooks`, { method: "POST", body: JSON.stringify({ session_id: session.id, ...body }) });
+  for (const word of ["one", "two", "three"]) {
+    await page.keyboard.type(word + " ");
+    // Each hook of this session redraws the panel.
+    await hook({ hook_event_name: "UserPromptSubmit" });
+    await hook({ hook_event_name: "Stop", last_assistant_message: word });
+    await page.waitForFunction((text) => document.querySelector("#context .doing")?.textContent?.endsWith(text), word);
+  }
+  await page.keyboard.type("!");
+  assert.equal(await field.inputValue(), "one two three !");
+  assert.ok(await field.evaluate((node) => document.activeElement === node));
+  await page.close();
+});

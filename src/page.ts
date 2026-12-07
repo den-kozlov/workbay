@@ -405,7 +405,10 @@ term.onData((data) => send({ type: "input", data }));
 term.focus();
 
 const panel = document.getElementById("context");
-let draft = "";
+// One textarea for the page's life: a redraw moves it, so the draft, the focus and the caret survive.
+const field = document.createElement("textarea");
+field.placeholder = "Comment";
+let project;
 
 function el(tag, className, value) {
   const node = document.createElement(tag);
@@ -427,6 +430,9 @@ function projectPath(context, ...rest) {
 }
 
 function drawPanel(context) {
+  // Read before the field moves into the new comments section: moving it drops the focus.
+  const typing = document.activeElement === field;
+  const { selectionStart, selectionEnd } = field;
   const { session, ticket } = context;
   const goal = session.action + ": " + ticket.title;
   const doing = el("p", "doing", [ticket.stage, goal, session.lastMessage].filter(Boolean).join(" · "));
@@ -460,18 +466,13 @@ function drawPanel(context) {
     item.append(el("div", "author", comment.author + " · " + comment.createdAt), el("p", "text", comment.body));
     comments.append(item);
   }
-  const field = el("textarea");
-  field.placeholder = "Comment";
-  field.value = draft;
-  field.addEventListener("input", () => (draft = field.value));
   const post = el("button", "send", "Comment");
   post.addEventListener("click", async () => {
-    if (draft.trim() === "") return;
+    if (field.value.trim() === "") return;
     post.disabled = true;
-    const response = await fetch(projectPath(context, "tasks", ticket.id, "comments"), { method: "POST", body: JSON.stringify({ body: draft }) });
+    const response = await fetch(projectPath(context, "tasks", ticket.id, "comments"), { method: "POST", body: JSON.stringify({ body: field.value }) });
     post.disabled = false;
     if (!response.ok) return alert((await response.json()).error);
-    draft = "";
     field.value = "";
   });
   comments.append(field, post);
@@ -509,19 +510,30 @@ function drawPanel(context) {
     comments,
     history,
   );
+  if (typing) {
+    field.focus();
+    field.setSelectionRange(selectionStart, selectionEnd);
+  }
 }
 
 async function loadPanel() {
   const response = await fetch("/api/sessions/" + encodeURIComponent(id) + "/context");
   const body = await response.json();
   if (!response.ok) return panel.replaceChildren(el("p", "error", body.error));
+  project = body.session.project;
   drawPanel(body);
 }
 
-// Any daemon event may change the panel: a tracker poll that changed a ticket, a hook, a stage move, a run.
+// Only a tracker change in the session's project (a poll, a stage move, a comment) or a hook of this session changes the panel.
+function changesPanel(event) {
+  return (event.type === "tickets-changed" && event.project === project) || (event.type === "session-changed" && event.session === id);
+}
+
 function listen() {
   const events = new WebSocket(location.origin.replace(/^http/, "ws") + "/api/events");
-  events.onmessage = loadPanel;
+  events.onmessage = (message) => {
+    if (changesPanel(JSON.parse(message.data))) loadPanel();
+  };
   events.onclose = () => setTimeout(listen, 1000);
 }
 
