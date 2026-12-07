@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { UnsupportedCapability, type TaskSource } from "../src/source.ts";
 import { beads, type BdIssue } from "../src/sources/beads.ts";
-import { github, GithubCapabilityError, type GhIssue } from "../src/sources/github.ts";
+import { closedWindow, github, GithubCapabilityError, openLimit, type GhIssue } from "../src/sources/github.ts";
 import { localMd } from "../src/sources/local-md.ts";
 import { memory } from "../src/sources/memory.ts";
 import { fakeBd } from "./fake-bd.ts";
@@ -149,10 +149,11 @@ test("github lists tickets with the cheap gh issue list and loads relations only
   const [listed] = await source.list();
 
   assert.deepEqual(calls, [
-    ["issue", "list", "--state", "all", "--limit", "1000", "--json", "number,title,labels,state,assignees,updatedAt,parent,subIssuesSummary,blockedBy", "--repo", "acme/app"],
+    ["issue", "list", "--state", "open", "--limit", "5000", "--json", "number,title,labels,state,assignees,updatedAt,parent,subIssuesSummary,blockedBy", "--repo", "acme/app"],
+    ["issue", "list", "--state", "closed", "--limit", "200", "--json", "number,title,labels,state,assignees,updatedAt,parent,subIssuesSummary,blockedBy", "--repo", "acme/app"],
   ]);
   assert.equal((await source.view("12")).changeKey, listed?.changeKey);
-  assert.deepEqual(calls[1], [
+  assert.deepEqual(calls[2], [
     "issue",
     "view",
     "12",
@@ -161,6 +162,39 @@ test("github lists tickets with the cheap gh issue list and loads relations only
     "--repo",
     "acme/app",
   ]);
+});
+
+const seeded = (count: number, state: "OPEN" | "CLOSED", from = 1): GhIssue[] =>
+  Array.from({ length: count }, (_, at) => ({
+    number: from + at,
+    title: `Issue ${from + at}`,
+    body: "",
+    labels: [],
+    state,
+    assignees: [],
+    updatedAt: "2026-12-01T09:00:00Z",
+    parent: null,
+    subIssues: { nodes: [] },
+    blockedBy: { nodes: [] },
+    blocking: { nodes: [] },
+    comments: [],
+  }));
+
+test("github list rejects, naming the limit, when the open issues reach it", async () => {
+  const source = github({ repo: "acme/app", run: fakeGh(seeded(openLimit, "OPEN")).run });
+
+  await assert.rejects(source.list(), new RegExp(`limit of ${openLimit} open issues in acme/app`));
+});
+
+test("github list keeps every open issue and the most recent closed window of 1000+ closed", async () => {
+  const source = github({ repo: "acme/app", run: fakeGh([...seeded(1200, "CLOSED"), ...seeded(3, "OPEN", 1201)]).run });
+
+  const listed = await source.list();
+
+  assert.deepEqual(listed.filter((t) => t.state === "open").map((t) => t.id), ["1203", "1202", "1201"]);
+  const closed = listed.filter((t) => t.state === "closed");
+  assert.equal(closed.length, closedWindow);
+  assert.equal(closed[0]?.id, "1200");
 });
 
 const keyOf = async (source: ReturnType<typeof github>, id: string) =>
@@ -179,7 +213,7 @@ test("github changes the blocked ticket's changeKey when its blocker closes or r
   calls.length = 0;
   const closed = await keyOf(source, a);
 
-  assert.equal(calls.length, 1);
+  assert.equal(calls.every(([, command]) => command === "list"), true);
   assert.notEqual(closed, open);
   assert.equal(issues.get(a)!.updatedAt, updatedAt);
   assert.deepEqual((await source.view(a)).blockedBy, []);

@@ -38,19 +38,25 @@ export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][]; i
     if (option(args, "--repo") !== "acme/app") throw new Error(`fake gh: no --repo acme/app in ${args.join(" ")}`);
     const [, command, id] = args;
     switch (command) {
-      case "list":
+      case "list": {
+        const state = option(args, "--state");
         return JSON.stringify(
-          [...issues.values()].map((issue) => ({
-            number: issue.number,
-            title: issue.title,
-            labels: issue.labels,
-            state: issue.state,
-            assignees: issue.assignees,
-            updatedAt: issue.updatedAt,
-            parent: issue.parent,
-            ...relations(issue),
-          })),
+          [...issues.values()]
+            .filter((issue) => state === "all" || issue.state === state?.toUpperCase())
+            .sort((a, b) => b.number - a.number)
+            .slice(0, Number(option(args, "--limit") ?? 30))
+            .map((issue) => ({
+              number: issue.number,
+              title: issue.title,
+              labels: issue.labels,
+              state: issue.state,
+              assignees: issue.assignees,
+              updatedAt: issue.updatedAt,
+              parent: issue.parent,
+              ...relations(issue),
+            })),
         );
+      }
       case "view":
         return JSON.stringify({ ...get(id), ...relations(get(id)) });
       case "edit": {
