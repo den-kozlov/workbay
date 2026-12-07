@@ -1,7 +1,7 @@
 // `workbay init`: writes `.workbay/` into a repository from a template.
 import { execFile } from "node:child_process";
 import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -56,7 +56,8 @@ export async function init({ path, template = "default", force = false, repo }: 
   const names = await templateNames();
   if (!names.includes(template)) throw new InitError(`no template ${template}; there are: ${names.join(", ")}`);
   const dir = join(path, ".workbay");
-  if (!force && (await stat(dir).then(() => true, () => false))) {
+  const exists = await stat(dir).then(() => true, () => false);
+  if (exists && !force) {
     throw new InitError(`${dir} already exists; pass --force to overwrite it`);
   }
 
@@ -71,31 +72,38 @@ export async function init({ path, template = "default", force = false, repo }: 
     "workflow.ts": workflow,
     ".gitignore": "state/\nnode_modules/\n",
     // The pin gives the IDE the SDK types; the paths entry gives them before `npm install`.
-    "package.json": `${JSON.stringify({ private: true, type: "module", devDependencies: { workbay: `file:${workbayRoot}` } }, null, 2)}\n`,
-    "tsconfig.json": `${JSON.stringify(
-      {
-        compilerOptions: {
-          target: "ES2024",
-          module: "NodeNext",
-          moduleResolution: "NodeNext",
-          strict: true,
-          noEmit: true,
-          allowImportingTsExtensions: true,
-          paths: { workbay: [join(workbayRoot, "src", "index.ts")] },
-        },
-        include: ["workflow.ts"],
+    "package.json": json({ private: true, type: "module", devDependencies: { workbay: `file:${workbayRoot}` } }),
+    "tsconfig.json": json({
+      compilerOptions: {
+        target: "ES2024",
+        module: "NodeNext",
+        moduleResolution: "NodeNext",
+        strict: true,
+        noEmit: true,
+        allowImportingTsExtensions: true,
+        paths: { workbay: [join(workbayRoot, "src", "index.ts")] },
       },
-      null,
-      2,
-    )}\n`,
+      include: ["workflow.ts"],
+    }),
   };
   await mkdir(dir, { recursive: true });
   for (const [name, content] of Object.entries(files)) await writeFile(join(dir, name), content);
+  const written = Object.keys(files).map((name) => join(".workbay", name));
 
   const claudeMdPath = join(path, "CLAUDE.md");
-  const claudeMd = await readFile(claudeMdPath, "utf8").catch(() => "");
+  const claudeMd = await readFile(claudeMdPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+    // Any other failure must not let the write below replace the file with the rule alone.
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
   const updated = withVerificationRule(claudeMd);
-  if (updated !== claudeMd) await writeFile(claudeMdPath, updated);
+  if (updated !== claudeMd) {
+    await writeFile(claudeMdPath, updated);
+    written.push("CLAUDE.md");
+  }
+  return written;
+}
 
-  return [...Object.keys(files).map((name) => relative(path, join(dir, name))), ...(updated === claudeMd ? [] : ["CLAUDE.md"])];
+function json(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
 }

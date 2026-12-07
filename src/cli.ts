@@ -104,7 +104,8 @@ async function main(args: string[]): Promise<number> {
 
   if (command === "init") {
     try {
-      const path = resolve(subcommand === undefined || subcommand.startsWith("--") ? "." : subcommand);
+      const pathArgument = args[1];
+      const path = resolve(pathArgument === undefined || pathArgument.startsWith("--") ? "." : pathArgument);
       const written = await init({ path, template: flag(args, "--template"), repo: flag(args, "--repo"), force: args.includes("--force") });
       for (const file of written) console.log(`wrote ${file}`);
       return 0;

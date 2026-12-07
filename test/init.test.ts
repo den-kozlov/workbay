@@ -28,7 +28,7 @@ async function repo(remote?: string): Promise<string> {
 type View = { name: string; error?: string; configError?: string; stages: Record<string, unknown> };
 
 let stand: Stand;
-let path = process.env.PATH;
+const path = process.env.PATH;
 before(async () => {
   // A gh that knows no issues, so the default template's github source polls without the network.
   const bin = await mkdtemp(join(tmpdir(), "workbay-gh-"));
@@ -46,8 +46,8 @@ async function loaded(project: string): Promise<View | undefined> {
   await stand.addProject(project);
   const deadline = Date.now() + 5000;
   for (;;) {
-    const view = ((await stand.projects()) as View[]).find((p) => p.name === "app" && p.stages !== undefined && Object.keys(p.stages).length > 0);
-    if (view !== undefined || Date.now() > deadline) return view ?? ((await stand.projects()) as View[]).find((p) => p.name === "app");
+    const view = ((await stand.projects()) as View[]).find((p) => p.name === "app");
+    if (Object.keys(view?.stages ?? {}).length > 0 || Date.now() > deadline) return view;
     await sleep(50);
   }
 }
@@ -104,8 +104,11 @@ test("init does not overwrite .workbay/ without --force", async () => {
 
 test("init without a GitHub remote or --repo asks for --repo", async () => {
   const project = await repo();
-  const failed = await workbayInit(project).catch((error: { stderr: string }) => error);
-  assert.match((failed as { stderr: string }).stderr, /--repo/);
+  const failed = await workbayInit(project).then(
+    () => assert.fail("init wrote a workflow with no GitHub repository"),
+    (error: { stderr: string }) => error,
+  );
+  assert.match(failed.stderr, /--repo/);
 });
 
 test("init adds the Verification rule to the Agent skills block of CLAUDE.md once", async () => {
@@ -116,7 +119,25 @@ test("init adds the Verification rule to the Agent skills block of CLAUDE.md onc
     await readFile(join(project, "CLAUDE.md"), "utf8"),
     `# App\n\n## Agent skills\n\n- Use /triage.\n${verificationRule}\n\n## Other\n\nText.\n`,
   );
+});
+
+test("the Verification rule makes an Agent skills block when CLAUDE.md has none, and is added once", () => {
   assert.equal(withVerificationRule(""), `## Agent skills\n\n${verificationRule}\n`);
   const once = withVerificationRule("# App\n");
+  assert.equal(once, `# App\n\n## Agent skills\n\n${verificationRule}\n`);
   assert.equal(withVerificationRule(once), once);
+});
+
+test("init leaves an unreadable CLAUDE.md as it is", async () => {
+  const project = await repo();
+  const claudeMd = join(project, "CLAUDE.md");
+  await writeFile(claudeMd, "# App\n");
+  await chmod(claudeMd, 0o200);
+  const failed = await workbayInit(project, "--repo", "acme/app").then(
+    () => assert.fail("init went on past an unreadable CLAUDE.md"),
+    (error: { code: number }) => error,
+  );
+  assert.equal(failed.code, 1);
+  await chmod(claudeMd, 0o600);
+  assert.equal(await readFile(claudeMd, "utf8"), "# App\n");
 });
