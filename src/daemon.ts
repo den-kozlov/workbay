@@ -4,15 +4,17 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { WebSocketServer, type WebSocket } from "ws";
-import { claudeAgentRunner, type AgentRunner, type Signal } from "./agent-runner.ts";
+import { claudeAgentRunner, type AgentOutcome, type AgentRunner, type Signal } from "./agent-runner.ts";
 import { isXtermAsset, page, sessionPage, xtermAsset } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
 import type { TicketSummary } from "./source.ts";
-import type { StageView } from "./workflow.ts";
+import type { RunConfig, StageView } from "./workflow.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
-import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
+import { branchOf, worktreeProvider, type SandboxProvider } from "./sandbox.ts";
 import { claudeAgentAdapter, hookEvents, launchSettings, projectSettings, titleOf, type AgentAdapter, type HookEvent, type Pty, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
@@ -184,6 +186,25 @@ function tabMessage(text: string): TabMessage | undefined {
   return typeof message === "object" && message !== null ? (message as TabMessage) : undefined;
 }
 
+const execFileAsync = promisify(execFile);
+
+/** How an implementer run ended: the signal and the question of NEEDS-HUMAN. */
+type Ending = Pick<AgentOutcome, "signal" | "question">;
+
+/** The step's template with `{{GATES}}` and the given placeholders filled in. */
+function fill(template: string, config: RunConfig, values: Record<string, string>): string {
+  const gates = (config.gates ?? []).join(" && ");
+  return Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{{${name}}}`, value), template.replaceAll("{{GATES}}", gates));
+}
+
+/** `<architecture>sound|blocked</architecture>` with its `<architecture-note>`; no verdict counts as blocked. */
+export function verdictOf(output: string): { sound: boolean; note: string } {
+  const verdict = /<architecture>\s*(sound|blocked)\s*<\/architecture>/.exec(output)?.[1];
+  const note = /<architecture-note>([\s\S]*?)<\/architecture-note>/.exec(output)?.[1]?.trim();
+  if (verdict === undefined) return { sound: false, note: note ?? "the reviewer gave no verdict" };
+  return { sound: verdict === "sound", note: note ?? "" };
+}
+
 function statusOf(signal: Signal | undefined): RunStatus {
   if (signal === "COMPLETE") return "complete";
   if (signal === "NEEDS-HUMAN") return "needs-human";
@@ -211,7 +232,7 @@ export async function startDaemon(options: {
   const projects = new Map<string, ProjectState>();
   /** The active runs by id; a ticket has at most one (D20). */
   const runs = new Map<string, RunView>();
-  const runsDone = new Set<Promise<void>>();
+  const runsDone = new Set<Promise<unknown>>();
   /** Sessions by id, ended ones too: their tab still shows the last screen. A ticket has one running (D20). */
   const sessions = new Map<string, Session>();
   /** What each active run may write to in the tracker, by run id. */
@@ -316,7 +337,7 @@ export async function startDaemon(options: {
     return state;
   }
 
-  function startRun(state: ProjectState, ticket: string): { view: RunView; done: Promise<void> } {
+  function startRun(state: ProjectState, ticket: string): { view: RunView; done: Promise<Ending> } {
     if (hasActiveRun(state.project.name, ticket)) throw new HttpError(409, `ticket ${ticket} already has a run`);
     const view: RunView = {
       id: randomUUID(),
@@ -455,14 +476,24 @@ export async function startDaemon(options: {
 
   function startExecutor(state: ProjectState): Promise<void> {
     const project = state.project.name;
+    /** How each implemented ticket's run ended, until its branch goes to the merger. */
+    const endings = new Map<string, Ending>();
     return runExecutor(
       {
         ready: () => readyTickets(state),
         plan: (tickets) => plan(state, tickets),
         async implement(ticket) {
           // A run started by hand on the ticket in the meantime answers 409; that ticket is busy anyway.
-          if (hasActiveRun(project, ticket)) return;
-          await startRun(state, ticket).done;
+          if (hasActiveRun(project, ticket)) return false;
+          const ending = await startRun(state, ticket).done;
+          if (ending.signal === undefined) return false;
+          endings.set(ticket, ending);
+          return true;
+        },
+        review: (ticket) => review(state, ticket),
+        async merge(tickets) {
+          await merge(state, tickets.map((ticket) => ({ ticket, ...endings.get(ticket) })));
+          for (const ticket of tickets) endings.delete(ticket);
         },
         async settings() {
           const { executor } = await state.worker.runConfig();
@@ -547,8 +578,69 @@ export async function startDaemon(options: {
     });
   }
 
+  /** A reviewer pass on the ticket's branch, in its worktree; a blocked verdict undoes the reviewer's commits and comments the note. */
+  async function review(state: ProjectState, ticket: string): Promise<boolean> {
+    const config = await state.worker.runConfig();
+    const role = config.roles?.reviewer;
+    const template = config.prompts?.review;
+    if (template === undefined) return true;
+    if (role === undefined) throw new Error("workflow.roles.reviewer is not set");
+    broadcast({ type: "executor", project: state.project.name, event: "review", ticket });
+    const env = await sandbox.create({ project: state.project.name, repo: state.project.path, id: ticket, prepare: config.prepare ?? [] });
+    const head = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: env.path })).stdout.trim();
+    const { output } = await runner.run({
+      cwd: env.path,
+      prompt: fill(template, config, { TICKET: ticket }),
+      model: role.model,
+      ...(role.effort === undefined ? {} : { effort: role.effort }),
+      env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: ticket },
+    });
+    const verdict = verdictOf(output);
+    if (verdict.sound) return true;
+    await execFileAsync("git", ["reset", "--hard", head], { cwd: env.path });
+    await state.worker.comment(ticket, `**Review blocked** the branch \`${env.branch}\`: ${verdict.note}`);
+    return false;
+  }
+
+  /**
+   * The merger merges the branches not yet in the base (git tells, not a state file); then each merged ticket
+   * is closed with its branch and worktree, or, when its run needed the human, stays open with the question.
+   */
+  async function merge(state: ProjectState, tickets: ({ ticket: string } & Ending)[]): Promise<void> {
+    const config = await state.worker.runConfig();
+    const role = config.roles?.merger;
+    const template = config.prompts?.merge;
+    if (template === undefined) return;
+    if (role === undefined) throw new Error("workflow.roles.merger is not set");
+    const repo = state.project.path;
+    const merged = (ticket: string) =>
+      execFileAsync("git", ["merge-base", "--is-ancestor", `refs/heads/${branchOf(ticket)}`, "HEAD"], { cwd: repo }).then(() => true, () => false);
+    const pending = [];
+    for (const { ticket } of tickets) if (!(await merged(ticket))) pending.push({ ticket, branch: branchOf(ticket) });
+    if (pending.length > 0) {
+      broadcast({ type: "executor", project: state.project.name, event: "merge", tickets: pending.map(({ ticket }) => ticket) });
+      await runner.run({
+        cwd: repo,
+        prompt: fill(template, config, { BRANCHES: JSON.stringify(pending) }),
+        model: role.model,
+        ...(role.effort === undefined ? {} : { effort: role.effort }),
+        env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name },
+      });
+    }
+    for (const { ticket, signal, question } of tickets) {
+      if (!(await merged(ticket))) continue;
+      if (signal === "NEEDS-HUMAN") {
+        await state.worker.comment(ticket, `**Merged, left open for the human:** ${question ?? "the run ended with NEEDS-HUMAN"}`);
+        continue;
+      }
+      await sandbox.remove({ project: state.project.name, repo, id: ticket });
+      await state.worker.close(ticket);
+    }
+    await refresh(state);
+  }
+
   /** One implementer pass in the ticket's worktree, castle-keep's implement step. */
-  async function executeRun(state: ProjectState, store: RunStore, view: RunView, publish: (event: RunEvent) => void): Promise<void> {
+  async function executeRun(state: ProjectState, store: RunStore, view: RunView, publish: (event: RunEvent) => void): Promise<Ending> {
     const run = view.id;
     publish({ type: "run-start", run, ticket: view.ticket, role: view.role });
     try {
@@ -588,11 +680,13 @@ export async function startDaemon(options: {
         ...(outcome.sessionId === undefined ? {} : { session_id: outcome.sessionId }),
       });
       publish({ type: "run-end", run, status: view.status });
+      return { ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) };
     } catch (error) {
       view.status = "failed";
       const message = (error as Error).message;
       store.update(run, { status: "failed", ended_at: new Date().toISOString(), error: message });
       publish({ type: "run-end", run, status: "failed", error: message });
+      return {};
     }
   }
 

@@ -1,6 +1,7 @@
 // The executor loop (castle-keep's engine): poll the ready tickets, let the
-// planner pick the ones that may run side by side, run an implementer on each,
-// at most `parallelism` at once; with no work, wait longer each time.
+// planner pick the ones that may run side by side, run an implementer and then
+// a reviewer on each, at most `parallelism` at once, and hand the sound branches
+// to the merger; with no work, wait longer each time.
 
 /** A ready ticket as the planner sees it. */
 export interface ReadyTicket {
@@ -48,8 +49,12 @@ export interface ExecutorHost {
   ready(): Promise<ReadyTicket[] | undefined>;
   /** One planner pass over the ready tickets: its output. */
   plan(tickets: ReadyTicket[]): Promise<string>;
-  /** One implementer run on the ticket, to its end. */
-  implement(ticket: string): Promise<void>;
+  /** One implementer run on the ticket, to its end: true when it ended with a signal. */
+  implement(ticket: string): Promise<boolean>;
+  /** One reviewer pass on the ticket's branch: true when the verdict is sound. */
+  review(ticket: string): Promise<boolean>;
+  /** Merges the tickets' branches into the base and closes what was merged. */
+  merge(tickets: string[]): Promise<void>;
   settings(): Promise<{ parallelism: number; maxPlannerFailures: number }>;
   /** Waits `ms`, or less when the executor stops. */
   idle(ms: number): Promise<void>;
@@ -89,7 +94,11 @@ export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Prom
       return false;
     }
     idleKey = undefined;
-    await pool(planned, parallelism, (id) => host.implement(id));
+    const sound = new Set<string>();
+    await pool(planned, parallelism, async (id) => {
+      if ((await host.implement(id)) && (await host.review(id))) sound.add(id);
+    });
+    if (sound.size > 0) await host.merge(planned.filter((id) => sound.has(id)));
     return true;
   }
 }

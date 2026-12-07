@@ -71,6 +71,16 @@ Read it whole, with its comments, its parent and its blockers: \`workbay task vi
 Work red-green-refactor, run the project's tests, and commit with \`Refs #{{TICKET}}\`.
 Tick each acceptance criterion you checked in the ticket body and comment the proof of each.
 End with <promise>COMPLETE</promise>, or with <promise>NEEDS-HUMAN</promise> after a comment that asks the human.`,
+    review: `Review the branch of ticket #{{TICKET}} in this worktree: \`workbay task view {{TICKET}}\`.
+Run the gates: {{GATES}}.
+Judge the architecture first. When its shape is wrong, change no code and answer <architecture>blocked</architecture>
+with <architecture-note>what is wrong</architecture-note>: the branch stays to the operator.
+Otherwise improve readability without changing behaviour, commit, and answer <architecture>sound</architecture>.
+Do not change the ticket's stage.`,
+    merge: `Merge these branches into the checked-out base, one at a time, each with \`git merge --no-ff\`: {{BRANCHES}}.
+Resolve conflicts yourself. Run the gates once, after the last merge: {{GATES}}.
+When they fail, fix them in a separate commit. Do not push, and do not change any ticket.`,
   },
+  gates: ["npm test"],
   prepare: ["npm ci"],
 });
