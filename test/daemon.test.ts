@@ -338,6 +338,7 @@ test("a fetch after a stalled event loop reuses the keep-alive socket, and close
   const daemon = await startDaemon({ home: await makeHome() });
   try {
     assert.deepEqual(await (await fetch(`${daemon.url}/api/projects`)).json(), []);
+    // Stall past Node's default 5 s keep-alive, then give one loop turn so both idle timers come due before the next fetch.
     const until = Date.now() + 6_500;
     while (Date.now() < until);
     await new Promise((resolve) => setImmediate(resolve));
