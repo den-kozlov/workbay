@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
@@ -69,7 +69,7 @@ const adapter = new FakeAdapter();
 
 before(async () => {
   const home = await makeHome();
-  repo = await makeProject("sigma", [ticket("1", "Triage me"), ticket("2", "Other"), ticket("3", "Hooked"), ticket("4", "Quiet")]);
+  repo = await makeProject("sigma", [ticket("1", "Triage me"), ticket("2", "Other"), ticket("3", "Hooked"), ticket("4", "Quiet"), ticket("5", "Malformed")]);
   await writeFile(join(repo, ".workbay", "workflow.ts"), workflowSource);
   daemon = await startDaemon({ home, pollMs: 50, adapter });
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
@@ -304,4 +304,22 @@ test("the Now strip lists active sessions, the waiting one first and lit; a clic
   } finally {
     await browser.close();
   }
+});
+
+test("a malformed .claude/settings.json answers 422 naming the file and starts no session", async () => {
+  const file = join(repo, ".claude", "settings.json");
+  await mkdir(join(repo, ".claude"), { recursive: true });
+  await writeFile(file, "{ not json");
+  const spawned = adapter.ptys.length;
+  try {
+    const response = await startTriage("5");
+    assert.equal(response.status, 422);
+    assert.match(((await response.json()) as { error: string }).error, new RegExp(file.replaceAll(/[.\\/]/g, "\\$&")));
+  } finally {
+    await rm(join(repo, ".claude"), { recursive: true });
+  }
+  assert.equal(adapter.ptys.length, spawned);
+  const db = new DatabaseSync(join(repo, ".workbay", "state", "workbay.db"));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM runs WHERE ticket = '5'").get()?.n, 0);
+  db.close();
 });

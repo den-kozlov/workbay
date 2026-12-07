@@ -64,18 +64,28 @@ export interface ClaudeSettings {
   [key: string]: unknown;
 }
 
+/** A .claude settings file that is not JSON. */
+export class MalformedSettings extends Error {}
+
 /** The project's Claude Code settings: .claude/settings.json under .claude/settings.local.json, hooks of both kept. */
 export async function projectSettings(cwd: string): Promise<ClaudeSettings> {
   let merged: ClaudeSettings = {};
   for (const name of ["settings.json", "settings.local.json"]) {
+    const file = join(cwd, ".claude", name);
     let text: string;
     try {
-      text = await readFile(join(cwd, ".claude", name), "utf8");
+      text = await readFile(file, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw error;
     }
-    merged = withHooks({ ...merged, ...(JSON.parse(text) as ClaudeSettings) }, merged.hooks ?? {});
+    let parsed: ClaudeSettings;
+    try {
+      parsed = JSON.parse(text) as ClaudeSettings;
+    } catch (error) {
+      throw new MalformedSettings(`${file} is not valid JSON: ${(error as Error).message}`);
+    }
+    merged = withHooks({ ...merged, ...parsed }, merged.hooks ?? {});
   }
   return merged;
 }
