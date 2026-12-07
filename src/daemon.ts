@@ -588,11 +588,9 @@ export async function startDaemon(options: {
     const settings = await sessionSettings(session.cwd);
     view.status = "running";
     view.waiting = false;
-    delete view.error;
     view.title = titleOf(view);
     session.hooked = false;
-    session.store.reopen(view.id);
-    if (state.failures.delete(`failure:${view.id}`)) broadcast({ type: "inbox-changed" });
+    dropFailure(session);
     launch(state, session, { settings, resume: true });
     sendStatus(session);
     return view;
@@ -810,24 +808,36 @@ export async function startDaemon(options: {
       if (typeof body.last_assistant_message === "string") session.view.lastMessage = body.last_assistant_message;
       setWaiting(session, true);
     } else if (event === "StopFailure") {
-      failSession(session, [body.error, body.error_details, body.message].find((text) => typeof text === "string") ?? "the agent failed");
+      failTurn(session, [body.error, body.error_details, body.message].find((text) => typeof text === "string") ?? "the agent failed");
     } else {
+      if (event === "UserPromptSubmit") clearTurnFailure(session);
       setWaiting(session, false);
     }
     return {};
   }
 
-  /** The agent reported its failure; the PTY stays up for the operator to read, and its exit no longer changes the status. */
-  function failSession(session: Session, error: string): void {
+  /** One turn failed on an API error; claude is back at its prompt, so the session stays running and the operator retries in the same tab. */
+  function failTurn(session: Session, error: string): void {
     const { view } = session;
-    view.status = "failed";
     view.error = error;
-    view.waiting = false;
-    view.title = titleOf(view);
-    session.store.update(view.id, { status: "failed", error });
+    view.waiting = true;
+    session.store.update(view.id, { error });
     addFailure(projectNamed(view.project), { id: `failure:${view.id}`, ticket: view.ticket, reason: error, since: new Date().toISOString(), url: view.url });
-    sendStatus(session);
     broadcast({ type: "session-changed", session: view.id });
+  }
+
+  /** The operator retried: the failed turn's error and its inbox item go. */
+  function clearTurnFailure(session: Session): void {
+    if (session.view.error === undefined) return;
+    dropFailure(session);
+    broadcast({ type: "session-changed", session: session.view.id });
+  }
+
+  /** The session's error goes from its view, its stored row (reopened as running) and the inbox. */
+  function dropFailure({ view, store }: Session): void {
+    delete view.error;
+    store.reopen(view.id);
+    if (projectNamed(view.project).failures.delete(`failure:${view.id}`)) broadcast({ type: "inbox-changed" });
   }
 
   function addFailure(state: ProjectState, failure: Failure): void {
@@ -861,7 +871,7 @@ export async function startDaemon(options: {
     };
     const items: InboxItem[] = [];
     for (const { view } of sessions.values()) {
-      if (view.project !== project || view.status !== "running" || !view.waiting) continue;
+      if (view.project !== project || view.status !== "running" || !view.waiting || view.error !== undefined) continue;
       items.push(withTicket({ id: `waiting:${view.id}`, kind: "waiting", ticket: view.ticket, reason: view.lastMessage ?? "waits for input", url: view.url, since: view.startedAt }));
     }
     for (const [ticket, { since, ...question }] of state.questions) {

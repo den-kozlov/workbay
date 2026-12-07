@@ -203,7 +203,7 @@ test("the PreToolUse hook denies a write outside the session's cwd and lets one 
   pty.exit(0);
 });
 
-test("Stop puts the session first in Now as waiting; UserPromptSubmit clears it; StopFailure fails it", async () => {
+test("Stop puts the session first in Now as waiting; UserPromptSubmit clears it; StopFailure errors it but keeps it running", async () => {
   const session = (await (await startTriage("3")).json()) as SessionView;
   const pty = adapter.ptys.at(-1)!;
   assert.equal(pty.spawn.sessionId, session.id);
@@ -226,10 +226,29 @@ test("Stop puts the session first in Now as waiting; UserPromptSubmit clears it;
 
   await hook(session.id, "StopFailure", { error: "rate_limit" });
   const sessions = (await (await fetch(`${daemon.url}/api/sessions`)).json()) as SessionView[];
-  const failed = sessions.find((view) => view.id === session.id);
-  assert.equal(failed?.status, "failed");
-  assert.equal(failed?.error, "rate_limit");
-  assert.ok(!(await nowList()).some((view) => view.id === session.id));
+  const errored = sessions.find((view) => view.id === session.id);
+  assert.equal(errored?.status, "running");
+  assert.equal(errored?.error, "rate_limit");
+  assert.equal(errored?.waiting, true);
+  assert.ok((await nowList()).some((view) => view.id === session.id));
+
+  const ptys = adapter.ptys.length;
+  assert.equal((await startTriage("3")).status, 409);
+  assert.equal((await fetch(`${daemon.url}/api/sessions/${session.id}/resume`, { method: "POST" })).status, 409);
+  assert.equal(adapter.ptys.length, ptys);
+
+  const tab = new WebSocket(`${daemon.url.replace("http", "ws")}/api/sessions/${session.id}/pty`);
+  await new Promise((resolve) => tab.on("open", resolve));
+  tab.send(JSON.stringify({ type: "input", data: "retry" }));
+  for (let tries = 0; tries < 100 && !pty.written.includes("retry"); tries++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(pty.written.includes("retry"));
+  tab.close();
+
+  await hook(session.id, "UserPromptSubmit");
+  const retried = ((await (await fetch(`${daemon.url}/api/sessions`)).json()) as SessionView[]).find((view) => view.id === session.id);
+  assert.equal(retried?.error, undefined);
+  assert.equal(retried?.status, "running");
+  pty.exit(0);
 });
 
 test("without hooks, a quiet PTY counts as waiting until the operator types", async () => {
