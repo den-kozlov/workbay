@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Signal } from "./agent-runner.ts";
+import type { AnswerRoute, Question } from "./inbox.ts";
 import type { ReportItem } from "./verification.ts";
 
 export type RunStatus = "running" | "complete" | "needs-human" | "incomplete" | "failed";
@@ -47,12 +48,19 @@ export interface SessionRow {
   cwd: string | null;
 }
 
-/** One session or run of a ticket, as its history shows it. */
+/** A question an AFK run asked, open until the operator answers it. */
+export interface AskedQuestion extends Question {
+  ticket: string;
+  since: string;
+}
+
+/** One session, run, question or answer of a ticket, as its history shows it. */
 export interface HistoryEntry {
   id: string;
-  kind: "session" | "run";
-  /** The session's action or the run's role. */
+  kind: "session" | "run" | "question" | "answer";
+  /** The session's action, the run's role, the question or the answer. */
   type: string;
+  /** A question is `open` or `answered`; an answer gives its route. */
   status: string;
   startedAt: string;
   endedAt?: string;
@@ -82,6 +90,10 @@ export class RunStore {
       CREATE TABLE IF NOT EXISTS run_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL, at TEXT NOT NULL, event TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS questions (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT NOT NULL, run TEXT, asked_at TEXT NOT NULL, question TEXT NOT NULL,
+        answer TEXT, route TEXT, answered_at TEXT, briefed INTEGER NOT NULL DEFAULT 0
+      );
     `);
     // A database made before sessions has no log column, one made before resume no cwd, one before verification no verification.
     const columns = this.db.prepare("SELECT name FROM pragma_table_info('runs')").all() as { name: string }[];
@@ -105,7 +117,7 @@ export class RunStore {
     const rows = this.db
       .prepare("SELECT id, mode, role, status, started_at, ended_at FROM runs WHERE ticket = ? ORDER BY started_at DESC")
       .all(ticket) as { id: string; mode: string; role: string; status: string; started_at: string; ended_at: string | null }[];
-    return rows.map((row) => ({
+    const runs: HistoryEntry[] = rows.map((row) => ({
       id: row.id,
       kind: row.mode === "pty" ? "session" : "run",
       type: row.role,
@@ -113,6 +125,42 @@ export class RunStore {
       startedAt: row.started_at,
       ...(row.ended_at === null ? {} : { endedAt: row.ended_at }),
     }));
+    const dialog = this.db
+      .prepare("SELECT seq, asked_at, question, answer, route, answered_at FROM questions WHERE ticket = ?")
+      .all(ticket) as { seq: number; asked_at: string; question: string; answer: string | null; route: string | null; answered_at: string | null }[];
+    const entries = dialog.flatMap((row): HistoryEntry[] => {
+      const asked: HistoryEntry = { id: `question-${row.seq}`, kind: "question", type: (JSON.parse(row.question) as Question).question, status: row.answer === null ? "open" : "answered", startedAt: row.asked_at };
+      if (row.answer === null || row.route === null || row.answered_at === null) return [asked];
+      return [asked, { id: `answer-${row.seq}`, kind: "answer", type: row.answer, status: row.route, startedAt: row.answered_at }];
+    });
+    // The answer of a dialog sorts before its question when both carry the same time.
+    return [...runs, ...entries].sort((a, b) => b.startedAt.localeCompare(a.startedAt) || Number(b.kind === "answer") - Number(a.kind === "answer"));
+  }
+
+  /** An AFK run's question; a newer one on the same ticket replaces the open one. */
+  ask(ticket: string, run: string | undefined, question: Question, askedAt: string): void {
+    this.db.prepare("DELETE FROM questions WHERE ticket = ? AND answer IS NULL").run(ticket);
+    this.db.prepare("INSERT INTO questions (ticket, run, asked_at, question) VALUES (?, ?, ?, ?)").run(ticket, run ?? null, askedAt, JSON.stringify(question));
+  }
+
+  /** The questions no one answered yet, oldest first. */
+  openQuestions(): AskedQuestion[] {
+    const rows = this.db.prepare("SELECT ticket, asked_at, question FROM questions WHERE answer IS NULL ORDER BY seq").all() as { ticket: string; asked_at: string; question: string }[];
+    return rows.map((row) => ({ ...(JSON.parse(row.question) as Question), ticket: row.ticket, since: row.asked_at }));
+  }
+
+  answer(ticket: string, answer: string, route: AnswerRoute, answeredAt: string): void {
+    this.db.prepare("UPDATE questions SET answer = ?, route = ?, answered_at = ? WHERE ticket = ? AND answer IS NULL").run(answer, route, answeredAt, ticket);
+  }
+
+  /** The answered dialog the ticket's next run has not read yet; the call marks it read. */
+  takeAnswer(ticket: string): { question: string; answer: string } | undefined {
+    const row = this.db
+      .prepare("SELECT seq, question, answer FROM questions WHERE ticket = ? AND answer IS NOT NULL AND briefed = 0 ORDER BY seq DESC LIMIT 1")
+      .get(ticket) as { seq: number; question: string; answer: string } | undefined;
+    if (row === undefined) return undefined;
+    this.db.prepare("UPDATE questions SET briefed = 1 WHERE ticket = ? AND answer IS NOT NULL").run(ticket);
+    return { question: (JSON.parse(row.question) as Question).question, answer: row.answer };
   }
 
   /** The verification report of the ticket's latest run that gave one. */
