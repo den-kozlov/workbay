@@ -137,10 +137,11 @@ test("a project's workflow priority overrides the default order", async () => {
   assert.deepEqual(await itemsOf("kappa"), ["follow-up #2", "waiting #1"]);
 });
 
-test("a session's API error is a failure in the inbox until the session resumes", async () => {
+test("a session's API error is a failure in the inbox until the operator submits a prompt", async () => {
   const [session] = ((await (await fetch(`${daemon.url}/api/sessions`)).json()) as { id: string; project: string }[]).filter((view) => view.project === "kappa");
   await hook(session!.id, "StopFailure");
   assert.deepEqual(await itemsOf("kappa"), ["follow-up #2", "failure #1"]);
-  assert.equal((await fetch(`${daemon.url}/api/sessions/${session!.id}/resume`, { method: "POST" })).status, 201);
+  assert.equal((await fetch(`${daemon.url}/api/sessions/${session!.id}/resume`, { method: "POST" })).status, 409);
+  await hook(session!.id, "UserPromptSubmit");
   assert.deepEqual(await itemsOf("kappa"), ["follow-up #2"]);
 });
