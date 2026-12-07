@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { page } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
+import type { TicketSummary } from "./source.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 
 export interface TicketView {
@@ -71,6 +72,10 @@ interface ProjectState {
   watcher?: FSWatcher;
   reloadTimer?: NodeJS.Timeout;
   reloads: number;
+  /** The last viewed ticket by id, with its stage: viewed again only when its `changeKey` changes. */
+  cache: Map<string, { changeKey: string; view: TicketView }>;
+  /** The poll in flight: a poll that comes while one runs waits for it instead of reading the tracker again. */
+  polling?: Promise<void>;
 }
 
 export async function startDaemon(options: {
@@ -95,18 +100,34 @@ export async function startDaemon(options: {
     for (const client of sockets.clients) client.send(message);
   }
 
-  async function refresh(state: ProjectState): Promise<void> {
+  async function ticketView(state: ProjectState, worker: ProjectWorker, summary: TicketSummary): Promise<TicketView> {
+    const cached = state.cache.get(summary.id);
+    if (cached?.changeKey === summary.changeKey) return cached.view;
+    const ticket = await worker.viewTicket(summary.id);
+    return { id: ticket.id, title: ticket.title, stage: await worker.stateOf(ticket) };
+  }
+
+  function refresh(state: ProjectState): Promise<void> {
+    if (state.polling === undefined) {
+      const polling = poll(state).finally(() => {
+        if (state.polling === polling) state.polling = undefined;
+      });
+      state.polling = polling;
+    }
+    return state.polling;
+  }
+
+  async function poll(state: ProjectState): Promise<void> {
     const { worker } = state;
     let next: ProjectView;
     try {
-      const tickets = await worker.listTickets();
-      const open = tickets.filter((ticket) => ticket.state === "open");
-      const views = await Promise.all(
-        open.map(async (ticket) => ({ id: ticket.id, title: ticket.title, stage: await worker.stateOf(ticket) })),
-      );
+      const open = (await worker.listTickets()).filter((summary) => summary.state === "open");
+      const views = await Promise.all(open.map((summary) => ticketView(state, worker, summary)));
+      // A reload swapped the worker while this poll ran; the new worker's poll has the answer.
+      if (state.worker !== worker) return;
+      state.cache = new Map(open.map((summary, at) => [summary.id, { changeKey: summary.changeKey, view: views[at]! }]));
       next = { ...state.project, tickets: views };
     } catch (error) {
-      // A reload stopped this worker mid-call; the new worker's refresh has the answer.
       if (state.worker !== worker) return;
       next = { ...state.project, tickets: state.view.tickets, error: (error as Error).message };
     }
@@ -119,7 +140,13 @@ export async function startDaemon(options: {
 
   async function open(project: Project): Promise<void> {
     if (projects.has(project.path)) return;
-    const state: ProjectState = { project, worker: new ProjectWorker(project.path), view: { ...project, tickets: [] }, reloads: 0 };
+    const state: ProjectState = {
+      project,
+      worker: new ProjectWorker(project.path),
+      view: { ...project, tickets: [] },
+      reloads: 0,
+      cache: new Map(),
+    };
     projects.set(project.path, state);
     watchWorkflow(state);
     await refresh(state);
@@ -127,7 +154,9 @@ export async function startDaemon(options: {
 
   function watchWorkflow(state: ProjectState): void {
     try {
-      state.watcher = watch(join(state.project.path, ".workbay"), () => {
+      // Only workflow.ts counts: the tracker's files and the adapters' logs live beside it in .workbay/.
+      state.watcher = watch(join(state.project.path, ".workbay"), (_event, filename) => {
+        if (filename !== "workflow.ts") return;
         clearTimeout(state.reloadTimer);
         state.reloadTimer = setTimeout(() => void reload(state), reloadDebounceMs);
       });
@@ -154,7 +183,11 @@ export async function startDaemon(options: {
     const previous = state.worker;
     state.worker = next;
     state.configError = undefined;
+    // The new workflow may stage the same tickets differently, so no cached view carries over.
+    state.cache = new Map();
     previous.stop();
+    // A poll still in flight reads the old worker; the refresh has to start on the new one.
+    state.polling = undefined;
     await refresh(state);
   }
 
@@ -184,7 +217,7 @@ export async function startDaemon(options: {
   await writeFile(infoFile(home), JSON.stringify({ pid: process.pid, url } satisfies DaemonInfo));
 
   await Promise.all((await listProjects(home)).map(open));
-  const poll = setInterval(() => {
+  const timer = setInterval(() => {
     for (const state of projects.values()) void refresh(state);
   }, pollMs);
 
@@ -192,7 +225,7 @@ export async function startDaemon(options: {
     url,
     async close() {
       closed = true;
-      clearInterval(poll);
+      clearInterval(timer);
       for (const state of projects.values()) {
         state.watcher?.close();
         clearTimeout(state.reloadTimer);

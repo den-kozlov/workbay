@@ -1,25 +1,15 @@
 import { z } from "zod";
-
-export interface Ticket {
-  id: string;
-  title: string;
-  labels: string[];
-  state: "open" | "closed";
-}
-
-export interface TrackerSource {
-  list(): Promise<Ticket[]> | Ticket[];
-}
+import type { TaskSource, Ticket } from "./source.ts";
 
 export interface Workflow {
-  source: TrackerSource;
+  source: TaskSource;
   stateOf(ticket: Ticket): string;
 }
 
 const fn = z.custom<(...args: never[]) => unknown>((value) => typeof value === "function", "expected a function");
 
 const workflowSchema = z.object({
-  source: z.object({ list: fn }),
+  source: z.object({ list: fn, view: fn }),
   stateOf: fn,
 });
 
@@ -33,9 +23,4 @@ export function defineWorkflow(workflow: Workflow): Workflow {
     throw new WorkflowError(lines.join("\n"));
   }
   return workflow;
-}
-
-/** A tracker held in memory; pass a function to read the tickets anew on each poll. */
-export function memory(tickets: Ticket[] | (() => Ticket[])): TrackerSource {
-  return { list: () => (typeof tickets === "function" ? tickets() : tickets) };
 }
