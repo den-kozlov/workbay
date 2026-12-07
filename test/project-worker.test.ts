@@ -28,11 +28,11 @@ test("a call sent while the worker is exiting rejects with the exit code, not th
   await assert.rejects(worker.listTickets(), /workflow worker exited with code 3/);
 });
 
-test("a call whose send fails to a worker that never exits still settles", async () => {
+test("a call whose send fails to a worker that never exits rejects with the send error", async () => {
   const worker = await workerThatDisconnects("lingering", "setInterval(() => {}, 1000);");
 
   try {
-    await assert.rejects(worker.listTickets(), (error: Error) => !/exited/.test(error.message));
+    await assert.rejects(worker.listTickets(), { code: "ERR_IPC_CHANNEL_CLOSED" });
   } finally {
     worker.stop();
   }
