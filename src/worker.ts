@@ -65,8 +65,8 @@ async function handle(request: RpcRequest): Promise<unknown> {
       await workflow.stages?.[request.stage]?.onEnter?.({ ticket: request.ticket, source: workflow.source });
       return null;
     case "runConfig": {
-      const { roles, prompts, prepare } = workflow;
-      return { roles, prompts, prepare };
+      const { roles, prompts, prepare, executor } = workflow;
+      return { roles, prompts, prepare, executor };
     }
     case "comment":
       return workflow.source.comment(request.ticketId, request.body);

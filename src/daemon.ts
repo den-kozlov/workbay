@@ -15,6 +15,7 @@ import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts
 import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
 import { claudeAgentAdapter, hookEvents, launchSettings, projectSettings, titleOf, type AgentAdapter, type HookEvent, type Pty, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
+import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
 import { OutOfScope, performTask, type RunScope, type TaskOperation } from "./tasks.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
@@ -114,6 +115,9 @@ interface ProjectState {
   polling?: Promise<void>;
   /** Opened on the project's first run or session. */
   store?: RunStore;
+  /** Tickets whose run ended with a signal: the executor does not take them again. */
+  settled: Set<string>;
+  executor?: Promise<void>;
 }
 
 class HttpError extends Error {
@@ -191,13 +195,15 @@ export async function startDaemon(options: {
   port?: number;
   pollMs?: number;
   reloadDebounceMs?: number;
+  /** The executor's first wait without work; it doubles up to 60 times this. */
+  idleMs?: number;
   runner?: AgentRunner;
   sandbox?: SandboxProvider;
   adapter?: AgentAdapter;
   /** How long a session's PTY stays quiet before it counts as waiting, when no hook ever came. */
   quietMs?: number;
 }): Promise<Daemon> {
-  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100, runner = claudeAgentRunner, adapter = claudeAgentAdapter, quietMs = 10_000 } = options;
+  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100, idleMs = baseIdleMs, runner = claudeAgentRunner, adapter = claudeAgentAdapter, quietMs = 10_000 } = options;
   const sandbox = options.sandbox ?? worktreeProvider(join(home, "worktrees"));
   const running = await runningDaemon(home);
   if (running !== undefined) throw new DaemonAlreadyRunning(running);
@@ -210,6 +216,8 @@ export async function startDaemon(options: {
   const sessions = new Map<string, Session>();
   /** What each active run may write to in the tracker, by run id. */
   const scopes = new Map<string, RunScope>();
+  /** Ends the executors' waits on close. */
+  const wakers = new Set<() => void>();
   let closed = false;
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => sendJson(response, 500, { error: String(error) }));
@@ -308,7 +316,7 @@ export async function startDaemon(options: {
     return state;
   }
 
-  function startRun(state: ProjectState, ticket: string): RunView {
+  function startRun(state: ProjectState, ticket: string): { view: RunView; done: Promise<void> } {
     if (hasActiveRun(state.project.name, ticket)) throw new HttpError(409, `ticket ${ticket} already has a run`);
     const view: RunView = {
       id: randomUUID(),
@@ -329,6 +337,7 @@ export async function startDaemon(options: {
     runs.set(view.id, view);
     scopes.set(view.id, { ticket, created: new Set() });
     const done = executeRun(state, store, view, publish).finally(() => {
+      if (view.status === "complete" || view.status === "needs-human") state.settled.add(ticket);
       runs.delete(view.id);
       scopes.delete(view.id);
       runsDone.delete(done);
@@ -336,7 +345,7 @@ export async function startDaemon(options: {
     });
     runsDone.add(done);
     void refresh(state);
-    return view;
+    return { view, done };
   }
 
   async function startSession(state: ProjectState, ticket: string, action: StageView["actions"][number]): Promise<SessionView> {
@@ -361,7 +370,7 @@ export async function startDaemon(options: {
     const log = join(logDir, `${id}.log`);
     const store = (state.store ??= new RunStore(state.project.path));
     store.startSession({ ...view, log });
-    const cwd = action.cwd === undefined ? state.project.path : join(state.project.path, action.cwd);
+    const cwd = await sessionCwd(state, ticket, action.cwd);
     const pty = adapter.spawn({
       cwd,
       sessionId: id,
@@ -395,6 +404,86 @@ export async function startDaemon(options: {
     });
     void refresh(state);
     return view;
+  }
+
+  /** The repo, a directory under it, or with `cwd: "worktree"` the ticket's worktree. */
+  async function sessionCwd(state: ProjectState, ticket: string, cwd: string | undefined): Promise<string> {
+    if (cwd === undefined) return state.project.path;
+    if (cwd !== "worktree") return join(state.project.path, cwd);
+    const { prepare = [] } = await state.worker.runConfig();
+    return (await sandbox.create({ project: state.project.name, repo: state.project.path, id: ticket, prepare })).path;
+  }
+
+  /** Open tickets in the executor's ready stage that no open ticket blocks and no run holds or has settled. */
+  async function readyTickets(state: ProjectState): Promise<ReadyTicket[] | undefined> {
+    const { executor } = await state.worker.runConfig();
+    if (executor === undefined) return undefined;
+    // A poll in flight may have read the tracker before the last run wrote to it.
+    await state.polling;
+    await refresh(state);
+    const { tickets } = state.view;
+    const closedIds = new Set(tickets.filter((ticket) => ticket.state === "closed").map((ticket) => ticket.id));
+    return tickets
+      .filter(
+        (ticket) =>
+          ticket.state === "open" &&
+          ticket.stage === executor.ready &&
+          ticket.blockedBy.every((blocker) => closedIds.has(blocker)) &&
+          !state.settled.has(ticket.id) &&
+          !hasActiveRun(state.project.name, ticket.id),
+      )
+      .map(({ id, title, labels }) => ({ id, title, labels, changeKey: state.cache.get(id)?.changeKey ?? "" }));
+  }
+
+  /** One planner pass in the repo; its output names the tickets to run. */
+  async function plan(state: ProjectState, tickets: ReadyTicket[]): Promise<string> {
+    const config = await state.worker.runConfig();
+    const role = config.roles?.planner;
+    const template = config.prompts?.plan;
+    if (role === undefined) throw new Error("workflow.roles.planner is not set");
+    if (template === undefined) throw new Error("workflow.prompts.plan is not set");
+    broadcast({ type: "executor", project: state.project.name, event: "plan", tickets: tickets.map((ticket) => ticket.id) });
+    const { output } = await runner.run({
+      cwd: state.project.path,
+      prompt: template.replaceAll("{{TICKETS}}", JSON.stringify(tickets)),
+      model: role.model,
+      ...(role.effort === undefined ? {} : { effort: role.effort }),
+      env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name },
+    });
+    return output;
+  }
+
+  function startExecutor(state: ProjectState): Promise<void> {
+    const project = state.project.name;
+    return runExecutor(
+      {
+        ready: () => readyTickets(state),
+        plan: (tickets) => plan(state, tickets),
+        async implement(ticket) {
+          // A run started by hand on the ticket in the meantime answers 409; that ticket is busy anyway.
+          if (hasActiveRun(project, ticket)) return;
+          await startRun(state, ticket).done;
+        },
+        async settings() {
+          const { executor } = await state.worker.runConfig();
+          return { parallelism: executor?.parallelism ?? 3, maxPlannerFailures: executor?.maxPlannerFailures ?? 3 };
+        },
+        idle(ms) {
+          broadcast({ type: "executor", project, event: "idle", waitMs: ms });
+          return new Promise((resolve) => {
+            const wake = () => {
+              clearTimeout(timer);
+              wakers.delete(wake);
+              resolve();
+            };
+            const timer = setTimeout(wake, ms);
+            wakers.add(wake);
+          });
+        },
+        stopped: () => closed,
+      },
+      idleMs,
+    );
   }
 
   function withPrompt(template: string | undefined, ticket: string): { prompt?: string } {
@@ -574,12 +663,14 @@ export async function startDaemon(options: {
       entered: new Map(),
       polled: false,
       stages: {},
+      settled: new Set(),
     };
     projects.set(project.path, state);
     watchWorkflow(state);
     // A worker that fails to load leaves no stages; the poll reports its error.
     state.stages = await state.worker.stages().catch(() => ({}));
     await refresh(state);
+    state.executor = startExecutor(state);
   }
 
   function watchWorkflow(state: ProjectState): void {
@@ -647,7 +738,7 @@ export async function startDaemon(options: {
       else json(status, body);
     } else if (request.method === "POST" && api === "api" && collection === "projects" && name !== undefined && kind === "runs" && rest.length === 0) {
       const state = projectNamed(name);
-      json(202, startRun(state, stringField(await readBody(request), "ticket")));
+      json(202, startRun(state, stringField(await readBody(request), "ticket")).view);
     } else if (api === "api" && collection === "runs" && name !== undefined && kind === "mcp" && rest.length === 0) {
       const run = runs.get(name);
       if (run === undefined) return json(404, { error: `no active run ${name}` });
@@ -719,6 +810,8 @@ export async function startDaemon(options: {
     async close() {
       closed = true;
       clearInterval(timer);
+      for (const wake of wakers) wake();
+      await Promise.all([...projects.values()].map((state) => state.executor));
       await Promise.all(runsDone);
       for (const { view, pty, store, quiet } of sessions.values()) {
         clearTimeout(quiet);
