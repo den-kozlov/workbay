@@ -104,7 +104,7 @@ test("the planner gets only unblocked ready tickets and implementers run its pla
       ticket("3", "Ready, left out of the plan", ["ready"]),
       blocked("4", "Blocked by an open ticket", "5"),
       ticket("5", "Not ready", ["needs-triage"]),
-      { ...blocked("6", "Blocked by a closed ticket", "7") },
+      blocked("6", "Blocked by a closed ticket", "7"),
       { ...ticket("7", "Done", ["ready"]), state: "closed" },
     ],
     runner,
