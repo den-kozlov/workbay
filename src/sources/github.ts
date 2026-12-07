@@ -91,6 +91,11 @@ function ticketOf(issue: GhIssue): Ticket {
   };
 }
 
+/** All open issues are listed; reaching this many is an error, never a silent cut. */
+export const openLimit = 5000;
+/** Only the most recent closed issues are listed: "Show closed" and `done` need no more. */
+export const closedWindow = 200;
+
 export function github(settings: { repo: string; cwd?: string; run?: RunGh }): TaskSource {
   const runGh: RunGh =
     settings.run ??
@@ -113,8 +118,13 @@ export function github(settings: { repo: string; cwd?: string; run?: RunGh }): T
   return {
     capabilities: allCapabilities,
     async list() {
-      const out = await run(["issue", "list", "--state", "all", "--limit", "1000", "--json", listFields]);
-      return (JSON.parse(out) as GhListed[]).map(summaryOf);
+      const listed = async (state: "open" | "closed", limit: number) =>
+        JSON.parse(await run(["issue", "list", "--state", state, "--limit", String(limit), "--json", listFields])) as GhListed[];
+      const [open, closed] = await Promise.all([listed("open", openLimit), listed("closed", closedWindow)]);
+      if (open.length >= openLimit) {
+        throw new Error(`gh issue list hit the limit of ${openLimit} open issues in ${settings.repo}; open issues past it would be lost`);
+      }
+      return [...open, ...closed].map(summaryOf);
     },
     view: async (id) => ticketOf(await viewIssue(id)),
     async setLabels(id, labels) {

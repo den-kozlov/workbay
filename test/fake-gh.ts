@@ -40,7 +40,11 @@ export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][]; i
     switch (command) {
       case "list":
         return JSON.stringify(
-          [...issues.values()].map((issue) => ({
+          [...issues.values()]
+            .filter((issue) => option(args, "--state") === "all" || issue.state === option(args, "--state")?.toUpperCase())
+            .sort((a, b) => b.number - a.number)
+            .slice(0, Number(option(args, "--limit") ?? 30))
+            .map((issue) => ({
             number: issue.number,
             title: issue.title,
             labels: issue.labels,
