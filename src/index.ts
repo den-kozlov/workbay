@@ -8,3 +8,4 @@ export { beads } from "./sources/beads.ts";
 export { github, GithubCapabilityError } from "./sources/github.ts";
 export { jev, type JevOptions } from "./plugins/jev.ts";
 export type { HeaderElement, Lifecycle, LifecycleEvent, LifecycleInfo, Plugin, PreStartInput, StartChanges, StartOptions } from "./plugin.ts";
+export { defaultPriority, type InboxItem, type InboxKind } from "./inbox.ts";

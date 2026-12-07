@@ -61,6 +61,16 @@ button:hover{border-color:var(--accent)}
 .badge{padding:0 7px;border-radius:999px;border:1px solid var(--line)}
 .badge.ok{color:var(--ok);border-color:var(--ok)}.badge.warn{color:var(--warn);border-color:var(--warn)}.badge.error{color:var(--bad);border-color:var(--bad)}
 .executor{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0}.executor ul{flex-basis:100%;margin:2px 0}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}
+.side{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+.side .tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:0 -10px 6px;padding:0 10px}
+.side .tabs .on{border-bottom:2px solid var(--accent);font-weight:600}
+.side .tabs button{border:none;border-radius:0;padding:4px 6px}
+.inbox h3{font-size:12px;margin:8px 0 4px;display:flex;gap:6px;align-items:center}
+.inbox .item{display:block;width:100%;text-align:left;margin-bottom:4px;padding:4px 8px}
+.inbox .item .what{font:12px var(--mono);color:var(--muted)}
+.inbox .item.waiting .what{color:var(--wait);font-weight:600}.inbox .item.failure .what{color:var(--bad)}
+.inbox .none{font-size:12px;color:var(--muted)}
 .kids{margin-left:22px;border-left:1px dashed var(--line);padding-left:6px}
 </style>
 </head>
@@ -73,11 +83,15 @@ button:hover{border-color:var(--accent)}
   <span class="legend">● stage · ⛔ blocker · ▶ session · ⚙ run</span>
 </div>
 <div class="now" id="now"><span class="label">Now</span></div>
+<div class="layout">
 <main id="projects"><p>Loading…</p></main>
+<aside class="side"><div class="tabs"><button class="on" id="inbox-tab">Inbox</button></div><div class="inbox" id="inbox"></div></aside>
+</div>
 <script>
 const root = document.getElementById("projects");
 const now = document.getElementById("now");
 const headerBar = document.getElementById("header");
+const inboxPanel = document.getElementById("inbox");
 const filters = { focus: false, hideBlocked: false, showClosed: false };
 const collapsed = new Set();
 let selected;
@@ -85,6 +99,7 @@ let projects = [];
 let runs = [];
 let sessions = [];
 let header = { limits: null, plugins: [] };
+let inbox = [];
 
 function el(tag, className, value) {
   const node = document.createElement(tag);
@@ -295,16 +310,46 @@ function drawHeader() {
   }
 }
 
+/** The Inbox tab: a section per project, items in the project's priority order; a click opens the session or the ticket. */
+function drawInbox() {
+  inboxPanel.replaceChildren();
+  if (inbox.length === 0) inboxPanel.append(el("p", "none", "Nothing waits for you"));
+  for (const { project, items } of inbox) {
+    const section = el("section", "inbox-project");
+    section.dataset.inbox = project;
+    const heading = el("h3");
+    const dot = el("span", "dot");
+    dot.style.background = colorOf(project);
+    heading.append(dot, el("span", "", project));
+    section.append(heading);
+    for (const item of items) {
+      const button = el("button", "item " + item.kind);
+      button.dataset.id = item.id;
+      button.title = item.reason;
+      button.append(el("div", "", "#" + item.ticket + " " + item.title), el("div", "what", item.kind + " · " + item.reason));
+      button.addEventListener("click", () => {
+        if (item.url) return window.open(item.url, "_blank");
+        selected = project + "#" + item.ticket;
+        draw();
+        root.querySelector('section[data-project="' + CSS.escape(project) + '"] .node[data-id="' + CSS.escape(item.ticket) + '"]')?.scrollIntoView({ block: "nearest" });
+      });
+      section.append(button);
+    }
+    inboxPanel.append(section);
+  }
+}
+
 function draw() {
   drawHeader();
   drawNow();
+  drawInbox();
   root.replaceChildren();
   if (projects.length === 0) root.append(el("p", "", "No projects. Run: workbay project add <path>"));
   for (const project of projects) root.append(renderProject(project));
 }
 
 async function load() {
-  [projects, runs, sessions, header] = await Promise.all([fetch("/api/projects"), fetch("/api/runs"), fetch("/api/now"), fetch("/api/header")].map(async (response) => (await response).json()));
+  [projects, runs, sessions, header, inbox] = await Promise.all([fetch("/api/projects"), fetch("/api/runs"), fetch("/api/now"), fetch("/api/header"), fetch("/api/inbox")].map(async (response) => (await response).json()));
   draw();
 }
 

@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import type { Plugin } from "./plugin.ts";
 import type { TaskSource, Ticket } from "./source.ts";
+import type { InboxItem } from "./inbox.ts";
 
 /** A button of a stage. With `to` it moves the ticket to that stage; `kind` and the rest describe a session. */
 export interface Action {
@@ -63,6 +64,8 @@ export interface Workflow {
   executor?: ExecutorConfig;
   /** Executor plugins, in order: `preStart`, `lifecycle`, `header`. */
   plugins?: Plugin[];
+  /** The inbox order within the project: a higher number comes first; `defaultPriority` when unset. */
+  priority?(item: InboxItem): number;
 }
 
 export interface ExecutorConfig {
@@ -134,6 +137,7 @@ const workflowSchema = z
       })
       .optional(),
     plugins: z.array(plugin).optional(),
+    priority: fn.optional(),
   })
   .superRefine((workflow, context) => {
     if (workflow.transition !== undefined) return;
