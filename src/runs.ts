@@ -104,6 +104,9 @@ export class RunStore {
         answer TEXT, route TEXT, answered_at TEXT, briefed INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS dismissed (item TEXT PRIMARY KEY, at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS flagged (ticket TEXT PRIMARY KEY, flags TEXT NOT NULL, since TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS looping (ticket TEXT PRIMARY KEY, fix_runs INTEGER NOT NULL, since TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS loop_base (ticket TEXT PRIMARY KEY, runs INTEGER NOT NULL);
     `);
     // A database made before sessions has no log column, one made before resume no cwd, one before verification no verification.
     const columns = this.db.prepare("SELECT name FROM pragma_table_info('runs')").all() as { name: string }[];
@@ -195,6 +198,40 @@ export class RunStore {
          ORDER BY f.started_at`,
       )
       .all() as unknown as FailedRun[];
+  }
+
+  /** The risk flags of the ticket's last flagged run; they replace the ticket's earlier flags. */
+  flag(ticket: string, flags: string[], since: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO flagged (ticket, flags, since) VALUES (?, ?, ?)").run(ticket, JSON.stringify(flags), since);
+  }
+
+  /** The operator dismissed the ticket's flags. */
+  unflag(ticket: string): void {
+    this.db.prepare("DELETE FROM flagged WHERE ticket = ?").run(ticket);
+  }
+
+  flagged(): { ticket: string; flags: string[]; since: string }[] {
+    const rows = this.db.prepare("SELECT ticket, flags, since FROM flagged").all() as { ticket: string; flags: string; since: string }[];
+    return rows.map((row) => ({ ticket: row.ticket, flags: JSON.parse(row.flags) as string[], since: row.since }));
+  }
+
+  /** The ticket reached maxFixRuns; the executor leaves it alone. */
+  loop(ticket: string, fixRuns: number, since: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO looping (ticket, fix_runs, since) VALUES (?, ?, ?)").run(ticket, fixRuns, since);
+  }
+
+  /** The operator dismissed the ticket's loop: its fix runs so far are forgiven. */
+  unloop(ticket: string, base: number): void {
+    this.db.prepare("DELETE FROM looping WHERE ticket = ?").run(ticket);
+    this.db.prepare("INSERT OR REPLACE INTO loop_base (ticket, runs) VALUES (?, ?)").run(ticket, base);
+  }
+
+  looping(): { ticket: string; fixRuns: number; since: string }[] {
+    return this.db.prepare("SELECT ticket, fix_runs AS fixRuns, since FROM looping").all() as { ticket: string; fixRuns: number; since: string }[];
+  }
+
+  loopBases(): { ticket: string; runs: number }[] {
+    return this.db.prepare("SELECT ticket, runs FROM loop_base").all() as { ticket: string; runs: number }[];
   }
 
   /** The operator dismissed an inbox item; it stays out of the inbox. */

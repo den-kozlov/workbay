@@ -41,6 +41,7 @@ class TestTouchingRunner implements AgentRunner {
 
 let daemon: Daemon;
 let repo: string;
+let home: string;
 const runner = new TestTouchingRunner();
 
 before(async () => {
@@ -54,7 +55,8 @@ before(async () => {
   await git(repo, "config", "user.email", "t@t");
   await git(repo, "add", ".gitignore");
   await git(repo, "commit", "-q", "-m", "init");
-  daemon = await startDaemon({ home: await makeHome(), pollMs: 50, runner });
+  home = await makeHome();
+  daemon = await startDaemon({ home, pollMs: 50, runner });
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
 });
 after(() => daemon.close());
@@ -67,6 +69,15 @@ async function run(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.fail("the run did not end");
+}
+
+async function restart(): Promise<void> {
+  await daemon.close();
+  daemon = await startDaemon({ home, pollMs: 50, runner });
+}
+
+async function dismiss(item: InboxItem | undefined): Promise<void> {
+  assert.equal((await fetch(`${daemon.url}/api/inbox/${encodeURIComponent(item!.id)}/dismiss`, { method: "POST" })).status, 200);
 }
 
 async function items(): Promise<InboxItem[]> {
@@ -100,7 +111,14 @@ test("a fix run that changes tests and grows large is flagged in the tree and th
   const [flag] = await items();
   assert.deepEqual({ kind: flag?.kind, ticket: flag?.ticket, reason: flag?.reason }, { kind: "flag", ticket: "1", reason: flags.join("; ") });
 
-  assert.equal((await fetch(`${daemon.url}/api/inbox/${encodeURIComponent(flag!.id)}/dismiss`, { method: "POST" })).status, 200);
+  await restart();
+  assert.deepEqual(await items(), [flag]);
+  await treeFlagsBecome(flags);
+
+  await dismiss(flag);
+  assert.deepEqual(await items(), []);
+  await treeFlagsBecome(undefined);
+  await restart();
   assert.deepEqual(await items(), []);
   await treeFlagsBecome(undefined);
 });
@@ -112,4 +130,25 @@ test("after three fix runs the ticket goes to the inbox", async () => {
   await run();
   const loop = (await items()).find((item) => item.kind === "loop");
   assert.deepEqual({ ticket: loop?.ticket, reason: loop?.reason }, { ticket: "1", reason: "3 fix runs; the executor leaves it to you" });
+});
+
+test("a loop survives a restart, the executor leaves its ticket alone, and a dismissed loop counts fix runs from the dismissal", async () => {
+  const loop = (await items()).find((item) => item.kind === "loop");
+  await restart();
+  assert.deepEqual((await items()).find((item) => item.kind === "loop"), loop);
+  const runs = runner.prompts.length;
+  await fetch(`${daemon.url}/api/projects/tau/executor/start`, { method: "POST" });
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await fetch(`${daemon.url}/api/projects/tau/executor/stop`, { method: "POST" });
+  assert.equal(runner.prompts.length, runs);
+
+  await dismiss(loop);
+  await restart();
+  await run();
+  await restart();
+  await run();
+  assert.equal((await items()).some((item) => item.kind === "loop"), false);
+  await run();
+  const next = (await items()).find((item) => item.kind === "loop");
+  assert.deepEqual({ ticket: next?.ticket, reason: next?.reason }, { ticket: "1", reason: "3 fix runs; the executor leaves it to you" });
 });
