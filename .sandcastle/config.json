@@ -37,11 +37,12 @@
     "merge": "./.sandcastle/merge-prompt.md"
   },
   "gates": [
-    "npm test"
+    "npm test",
+    "npm run typecheck"
   ],
   "hooks": {
     "sandbox.worktreeBuildup": [
-      "npm ci"
+      "npm ci --include=dev"
     ]
   },
   "plugins": [

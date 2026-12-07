@@ -167,7 +167,7 @@ test("a malformed tab message or socket path leaves the daemon running", async (
 
 const hookUrl = () => `${daemon.url}/api/hooks`;
 
-function hook(sessionId: string, event: string, fields: Record<string, string> = {}) {
+function hook(sessionId: string, event: string, fields: Record<string, unknown> = {}) {
   return fetch(hookUrl(), { method: "POST", body: JSON.stringify({ session_id: sessionId, hook_event_name: event, ...fields }) });
 }
 

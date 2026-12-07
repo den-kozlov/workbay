@@ -1094,7 +1094,7 @@ export async function startDaemon(options: {
         if (branch.failedMerges < maxFailedMerges && !(await merged(branch.branch))) pending.push(branch);
       }
     }
-    if (pending.length > 0) {
+    if (pending.length > 0 && template !== undefined) {
       if (role === undefined) throw new Error("workflow.roles.merger is not set");
       broadcast({ type: "executor", project: state.project.name, event: "merge", tickets: pending.map(({ ticket }) => ticket) });
       await runner.run({

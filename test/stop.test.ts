@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon, type ExecutorView } from "../src/daemon.ts";
 import { preflight } from "../src/preflight.ts";
+import type { RunConfig } from "../src/workflow.ts";
 import { makeHome, makeProject, until } from "./stand.ts";
 
 const exec = promisify(execFile);
@@ -75,7 +76,7 @@ async function repoWith(ids: string[]): Promise<string> {
   return repo;
 }
 
-async function stand(ids: string[], options: { preflight?: (repo: string, config: never) => Promise<string[]> } = {}) {
+async function stand(ids: string[], options: { preflight?: (repo: string, config: RunConfig) => Promise<string[]> } = {}) {
   const home = await makeHome();
   const repo = await repoWith(ids);
   const runner = new ScriptedRunner(repo);

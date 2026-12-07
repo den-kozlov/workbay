@@ -37,10 +37,12 @@ export async function performTask(worker: ProjectWorker, operation: TaskOperatio
     case "view":
       return worker.viewTicket(operation.id);
     case "comment":
-      return worker.comment(operation.id, operation.body);
+      await worker.comment(operation.id, operation.body);
+      return undefined;
     case "edit": {
       const { title, body } = operation;
-      return worker.edit(operation.id, { ...(title === undefined ? {} : { title }), ...(body === undefined ? {} : { body }) });
+      await worker.edit(operation.id, { ...(title === undefined ? {} : { title }), ...(body === undefined ? {} : { body }) });
+      return undefined;
     }
     case "create": {
       const { title, parent, followUpOf } = operation;
@@ -50,9 +52,11 @@ export async function performTask(worker: ProjectWorker, operation: TaskOperatio
       return created;
     }
     case "block":
-      return worker.linkBlocker(operation.id, operation.blocker);
+      await worker.linkBlocker(operation.id, operation.blocker);
+      return undefined;
     case "needs-human":
-      return worker.comment(operation.id, shortQuestion(operation));
+      await worker.comment(operation.id, shortQuestion(operation));
+      return undefined;
   }
 }
 
