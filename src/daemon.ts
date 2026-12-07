@@ -343,8 +343,10 @@ export async function startDaemon(options: {
     };
     const parents: TicketLink[] = [];
     // Up to the root, which is a PRD or a wayfinder map; a cycle in the tracker stops the walk.
-    for (let parent = view.parent; parent !== undefined && !parents.some((link) => link.id === parent); parent = byId.get(parent)?.parent) {
+    let parent = view.parent;
+    while (parent !== undefined && !parents.some((link) => link.id === parent)) {
       parents.unshift(linkOf(parent));
+      parent = byId.get(parent)?.parent;
     }
     return {
       session: session.view,

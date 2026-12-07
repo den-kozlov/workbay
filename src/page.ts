@@ -352,7 +352,7 @@ function links(className, heading, tickets) {
   return section;
 }
 
-function ticketPath(context, ...rest) {
+function projectPath(context, ...rest) {
   return "/api/projects/" + [context.session.project, ...rest].map(encodeURIComponent).join("/");
 }
 
@@ -369,8 +369,9 @@ function drawPanel(context) {
     button.dataset.action = action.id;
     button.addEventListener("click", async () => {
       button.disabled = true;
+      // Opened inside the click, before the await, so the browser does not block it as a popup.
       const tab = action.kind === "pty" ? window.open("", "_blank") : null;
-      const response = await fetch(ticketPath(context, "tickets", ticket.id, "actions", action.id), { method: "POST" });
+      const response = await fetch(projectPath(context, "tickets", ticket.id, "actions", action.id), { method: "POST" });
       const body = await response.json();
       if (!response.ok) {
         tab?.close();
@@ -393,17 +394,17 @@ function drawPanel(context) {
   field.placeholder = "Comment";
   field.value = draft;
   field.addEventListener("input", () => (draft = field.value));
-  const send = el("button", "send", "Comment");
-  send.addEventListener("click", async () => {
+  const post = el("button", "send", "Comment");
+  post.addEventListener("click", async () => {
     if (draft.trim() === "") return;
-    send.disabled = true;
-    const response = await fetch(ticketPath(context, "tasks", ticket.id, "comments"), { method: "POST", body: JSON.stringify({ body: draft }) });
-    send.disabled = false;
+    post.disabled = true;
+    const response = await fetch(projectPath(context, "tasks", ticket.id, "comments"), { method: "POST", body: JSON.stringify({ body: draft }) });
+    post.disabled = false;
     if (!response.ok) return alert((await response.json()).error);
     draft = "";
     field.value = "";
   });
-  comments.append(field, send);
+  comments.append(field, post);
 
   const heading = el("h1");
   heading.append(el("span", "num", "#" + ticket.id + " "), el("span", "title", ticket.title));
@@ -429,7 +430,7 @@ async function loadPanel() {
   drawPanel(body);
 }
 
-// Every tracker poll that changed a ticket, a hook or a stage move comes as an event.
+// Any daemon event may change the panel: a tracker poll that changed a ticket, a hook, a stage move, a run.
 function listen() {
   const events = new WebSocket(location.origin.replace(/^http/, "ws") + "/api/events");
   events.onmessage = loadPanel;
