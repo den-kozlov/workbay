@@ -172,6 +172,20 @@ export default defineWorkflow({
   await page.close();
 });
 
+test("a collapsed ticket hides its grandchildren too", async () => {
+  await stand.addProject(
+    await stand.makeProject("psi", [ticket("1", "Root"), { ...ticket("2", "Child"), parent: "1" }, { ...ticket("3", "Grandchild"), parent: "2" }]),
+  );
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="psi"]');
+  await section.locator('.node[data-id="3"]').waitFor();
+
+  await section.locator('.node[data-id="1"] .tog').click();
+  assert.deepEqual(await ids(section.locator(".node")), ["1"]);
+  await page.close();
+});
+
 test("the action bar shows only under the selected card, and hover moves no row", async () => {
   await stand.addProject(
     await stand.makeProject("upsilon", [ticket("1", "First", ["stage:ready-for-agent"]), ticket("2", "Second"), ticket("3", "Third")]),

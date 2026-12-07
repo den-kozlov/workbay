@@ -136,16 +136,37 @@ function renderProject(project) {
     for (let link = ticket; link !== undefined && !focused.has(link.id); link = byId.get(link.parent)) focused.add(link.id);
   }
   const key = (ticket) => project.name + "#" + ticket.id;
-  const placed = new Set();
 
-  function nodeOf(ticket) {
+  // The tree is laid out before it is drawn, so a collapsed ticket still places its whole subtree.
+  const childrenOf = new Map();
+  const placed = new Set();
+  function place(ticket) {
     placed.add(ticket.id);
-    const wrap = el("div", "branch");
-    const blockers = openBlockers(ticket);
-    const hidden = (ticket.state === "closed" && !filters.showClosed) || (filters.hideBlocked && blockers.length > 0);
     // A parent cycle in the tracker stops the walk down at a ticket already in the tree.
     const children = ticket.children.map((id) => byId.get(id)).filter((child) => child !== undefined && !placed.has(child.id));
     for (const child of children) placed.add(child.id);
+    childrenOf.set(ticket.id, children);
+    for (const child of children) place(child);
+  }
+  const roots = [];
+  // A ticket whose parent the tracker did not list is a root, so nothing drops out of the tree.
+  for (const ticket of project.tickets) {
+    if (byId.has(ticket.parent)) continue;
+    roots.push(ticket);
+    place(ticket);
+  }
+  // A ticket in a parent cycle reaches no root, so it is a root itself.
+  for (const ticket of project.tickets) {
+    if (placed.has(ticket.id)) continue;
+    roots.push(ticket);
+    place(ticket);
+  }
+
+  function nodeOf(ticket) {
+    const wrap = el("div", "branch");
+    const blockers = openBlockers(ticket);
+    const hidden = (ticket.state === "closed" && !filters.showClosed) || (filters.hideBlocked && blockers.length > 0);
+    const children = childrenOf.get(ticket.id);
     if (hidden && children.length === 0) return wrap;
 
     const row = el("div", "node");
@@ -230,10 +251,7 @@ function renderProject(project) {
   section.append(heading, executorBar(project));
   if (project.configError) section.append(el("p", "error config-error", "Config broken, running last good version: " + project.configError));
   if (project.error) section.append(el("p", "error", project.error));
-  // A ticket whose parent the tracker did not list is a root, so nothing drops out of the tree.
-  for (const ticket of project.tickets) if (!byId.has(ticket.parent)) section.append(nodeOf(ticket));
-  // A ticket in a parent cycle reaches no root, so it is a root itself.
-  for (const ticket of project.tickets) if (!placed.has(ticket.id)) section.append(nodeOf(ticket));
+  for (const root of roots) section.append(nodeOf(root));
   return section;
 }
 
