@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import type { TaskSource, Ticket } from "./source.ts";
 
 /** A button of a stage. With `to` it moves the ticket to that stage; `kind` and the rest describe a session (#28). */
@@ -28,12 +29,24 @@ export interface Stage {
   display?: { label?: string; color?: string };
 }
 
+export type Role = "planner" | "implementer" | "reviewer" | "merger";
+
+export interface RoleConfig {
+  model: string;
+  effort?: EffortLevel;
+}
+
 export interface Workflow {
   source: TaskSource;
   stateOf(ticket: Ticket): string;
   stages?: Record<string, Stage>;
   /** Moves the ticket to the stage `to` with the tracker's primitives. */
   transition?(context: StageContext & { to: string }): unknown;
+  roles?: Partial<Record<Role, RoleConfig>>;
+  /** Prompt templates by step; `{{TICKET}}` stands for the ticket id. */
+  prompts?: { implement?: string };
+  /** Shell commands run in a new worktree before the agent starts. */
+  prepare?: string[];
 }
 
 /** The serializable part of a stage that the daemon and the page see. */
@@ -42,7 +55,11 @@ export interface StageView {
   display?: Stage["display"];
 }
 
+/** The plain-data part of a workflow, which the worker hands to the daemon. */
+export type RunConfig = Pick<Workflow, "roles" | "prompts" | "prepare">;
+
 const fn = z.custom<(...args: never[]) => unknown>((value) => typeof value === "function", "expected a function");
+const role = z.object({ model: z.string(), effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional() });
 
 const actionSchema = z.strictObject({
   label: z.string().optional(),
@@ -68,6 +85,9 @@ const workflowSchema = z
     stateOf: fn,
     stages: z.record(z.string(), stageSchema).optional(),
     transition: fn.optional(),
+    roles: z.object({ planner: role, implementer: role, reviewer: role, merger: role }).partial().optional(),
+    prompts: z.object({ implement: z.string() }).partial().optional(),
+    prepare: z.array(z.string()).optional(),
   })
   .superRefine((workflow, context) => {
     if (workflow.transition !== undefined) return;

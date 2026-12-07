@@ -3,7 +3,7 @@
 import { createJiti } from "jiti";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Ticket } from "./source.ts";
+import type { NewTicket, Ticket } from "./source.ts";
 import { stageViews, type Workflow } from "./workflow.ts";
 
 export type RpcCall =
@@ -12,7 +12,12 @@ export type RpcCall =
   | { method: "stateOf"; ticket: Ticket }
   | { method: "stages" }
   | { method: "transition"; ticketId: string; to: string }
-  | { method: "enter"; ticket: Ticket; stage: string };
+  | { method: "enter"; ticket: Ticket; stage: string }
+  | { method: "runConfig" }
+  | { method: "comment"; ticketId: string; body: string }
+  | { method: "edit"; ticketId: string; change: { title?: string; body?: string } }
+  | { method: "create"; ticket: NewTicket }
+  | { method: "linkBlocker"; ticketId: string; blocker: string };
 export type RpcRequest = RpcCall & { id: number };
 
 export type RpcResponse =
@@ -59,6 +64,18 @@ async function handle(request: RpcRequest): Promise<unknown> {
     case "enter":
       await workflow.stages?.[request.stage]?.onEnter?.({ ticket: request.ticket, source: workflow.source });
       return null;
+    case "runConfig": {
+      const { roles, prompts, prepare } = workflow;
+      return { roles, prompts, prepare };
+    }
+    case "comment":
+      return workflow.source.comment(request.ticketId, request.body);
+    case "edit":
+      return workflow.source.edit(request.ticketId, request.change);
+    case "create":
+      return workflow.source.create(request.ticket);
+    case "linkBlocker":
+      return workflow.source.linkBlocker(request.ticketId, request.blocker);
   }
 }
 

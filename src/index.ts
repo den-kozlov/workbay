@@ -1,5 +1,5 @@
 export { defineWorkflow } from "./workflow.ts";
-export type { Action, Stage, StageContext, Workflow } from "./workflow.ts";
+export type { Action, Role, RoleConfig, Stage, StageContext, Workflow } from "./workflow.ts";
 export { UnsupportedCapability } from "./source.ts";
 export type { Capability, Comment, NewTicket, TaskSource, Ticket, TicketSummary } from "./source.ts";
 export { memory, type TicketInput } from "./sources/memory.ts";

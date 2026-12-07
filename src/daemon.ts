@@ -2,13 +2,17 @@ import { watch, type FSWatcher } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
+import { claudeAgentRunner, type AgentRunner, type Signal } from "./agent-runner.ts";
 import { page } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
 import type { TicketSummary } from "./source.ts";
 import type { StageView } from "./workflow.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
+import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
+import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
 export interface TicketView {
@@ -25,7 +29,7 @@ export interface TicketView {
   /** The ticket this one was split off from, read from a "Follow-up of #N" line in its body. */
   followUpOf?: string;
   updatedAt: string;
-  /** The daemon's sub-state (session, run, waiting, failed, question); the daemon runs no sessions yet. */
+  /** The daemon's sub-state (session, run, waiting, failed, question); only `⚙ run` exists yet. */
   substate?: string;
 }
 
@@ -105,6 +109,41 @@ interface ProjectState {
   stages: Record<string, StageView>;
   /** The poll in flight: a poll that comes while one runs waits for it instead of reading the tracker again. */
   polling?: Promise<void>;
+  /** Opened on the project's first run. */
+  store?: RunStore;
+}
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function readBody(request: IncomingMessage): Promise<Record<string, unknown>> {
+  let body = "";
+  for await (const chunk of request) body += chunk;
+  const parsed: unknown = body === "" ? {} : JSON.parse(body);
+  if (typeof parsed !== "object" || parsed === null) throw new HttpError(400, "body must be a JSON object");
+  return parsed as Record<string, unknown>;
+}
+
+function stringField(body: Record<string, unknown>, name: string): string {
+  const value = body[name];
+  if (typeof value !== "string") throw new HttpError(400, `body.${name} must be a string`);
+  return value;
+}
+
+function optionalString(body: Record<string, unknown>, name: string): string | undefined {
+  return body[name] === undefined ? undefined : stringField(body, name);
+}
+
+function statusOf(signal: Signal | undefined): RunStatus {
+  if (signal === "COMPLETE") return "complete";
+  if (signal === "NEEDS-HUMAN") return "needs-human";
+  return "incomplete";
 }
 
 export async function startDaemon(options: {
@@ -112,12 +151,18 @@ export async function startDaemon(options: {
   port?: number;
   pollMs?: number;
   reloadDebounceMs?: number;
+  runner?: AgentRunner;
+  sandbox?: SandboxProvider;
 }): Promise<Daemon> {
-  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100 } = options;
+  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100, runner = claudeAgentRunner } = options;
+  const sandbox = options.sandbox ?? worktreeProvider(join(home, "worktrees"));
   const running = await runningDaemon(home);
   if (running !== undefined) throw new DaemonAlreadyRunning(running);
 
   const projects = new Map<string, ProjectState>();
+  /** The active runs by id; a ticket has at most one (D20). */
+  const runs = new Map<string, RunView>();
+  const runsDone = new Set<Promise<void>>();
   let closed = false;
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => sendJson(response, 500, { error: String(error) }));
@@ -176,7 +221,7 @@ export async function startDaemon(options: {
       if (state.worker !== worker) return;
       state.cache = new Map(summaries.map((summary, at) => [summary.id, { changeKey: summary.changeKey, view: views[at]! }]));
       state.polled = true;
-      next = { ...state.project, tickets: views, stages: state.stages };
+      next = { ...state.project, tickets: views.map((view) => withSubstate(state, view)), stages: state.stages };
     } catch (error) {
       if (state.worker !== worker) return;
       next = { ...state.project, tickets: state.view.tickets, stages: state.stages, error: (error as Error).message };
@@ -186,6 +231,125 @@ export async function startDaemon(options: {
       state.view = next;
       broadcast({ type: "tickets-changed", project: state.project.name });
     }
+  }
+
+  function hasActiveRun(project: string, ticket: string): boolean {
+    return [...runs.values()].some((run) => run.project === project && run.ticket === ticket);
+  }
+
+  function withSubstate(state: ProjectState, view: TicketView): TicketView {
+    return hasActiveRun(state.project.name, view.id) ? { ...view, substate: "⚙ run" } : view;
+  }
+
+  function projectNamed(name: string): ProjectState {
+    const state = [...projects.values()].find((candidate) => candidate.project.name === name);
+    if (state === undefined) throw new HttpError(404, `no project named ${name}`);
+    return state;
+  }
+
+  function startRun(state: ProjectState, ticket: string): RunView {
+    if (hasActiveRun(state.project.name, ticket)) throw new HttpError(409, `ticket ${ticket} already has a run`);
+    const view: RunView = {
+      id: randomUUID(),
+      project: state.project.name,
+      ticket,
+      role: "implementer",
+      status: "running",
+      startedAt: new Date().toISOString(),
+    };
+    const store = (state.store ??= new RunStore(state.project.path));
+    store.start(view);
+    const publish = (event: RunEvent) => {
+      store.record(event);
+      if (event.type === "phase") view.phase = event.phase;
+      if (event.type === "agent-start") view.model = event.model;
+      broadcast({ type: "run-event", project: state.project.name, event });
+    };
+    runs.set(view.id, view);
+    const done = executeRun(state, store, view, publish).finally(() => {
+      runs.delete(view.id);
+      runsDone.delete(done);
+      void refresh(state);
+    });
+    runsDone.add(done);
+    void refresh(state);
+    return view;
+  }
+
+  /** One implementer pass in the ticket's worktree, castle-keep's implement step. */
+  async function executeRun(state: ProjectState, store: RunStore, view: RunView, publish: (event: RunEvent) => void): Promise<void> {
+    const run = view.id;
+    publish({ type: "run-start", run, ticket: view.ticket, role: view.role });
+    try {
+      const config = await state.worker.runConfig();
+      const role = config.roles?.implementer;
+      const template = config.prompts?.implement;
+      if (role === undefined) throw new Error("workflow.roles.implementer is not set");
+      if (template === undefined) throw new Error("workflow.prompts.implement is not set");
+
+      publish({ type: "phase", run, phase: "create" });
+      const env = await sandbox.create({ project: state.project.name, repo: state.project.path, id: view.ticket, prepare: config.prepare ?? [] });
+      view.branch = env.branch;
+      store.update(run, { worktree: env.path, branch: env.branch });
+
+      publish({ type: "phase", run, phase: "agent" });
+      publish({ type: "agent-start", run, role: view.role, model: role.model });
+      const outcome = await runner.run({
+        cwd: env.path,
+        prompt: template.replaceAll("{{TICKET}}", view.ticket),
+        model: role.model,
+        ...(role.effort === undefined ? {} : { effort: role.effort }),
+        env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket },
+      });
+      const { signal, question } = outcome;
+      publish({ type: "agent-end", run, ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) });
+
+      const artifacts = await env.collect(outcome);
+      publish({ type: "agent-commits", run, commits: artifacts.commits });
+      view.status = statusOf(signal);
+      store.update(run, {
+        status: view.status,
+        ended_at: new Date().toISOString(),
+        diff: artifacts.diff,
+        ...(signal === undefined ? {} : { signal }),
+        ...(question === undefined ? {} : { question }),
+        ...(outcome.sessionId === undefined ? {} : { session_id: outcome.sessionId }),
+      });
+      publish({ type: "run-end", run, status: view.status });
+    } catch (error) {
+      view.status = "failed";
+      const message = (error as Error).message;
+      store.update(run, { status: "failed", ended_at: new Date().toISOString(), error: message });
+      publish({ type: "run-end", run, status: "failed", error: message });
+    }
+  }
+
+  async function routeTask(state: ProjectState, method: string, rest: string[], request: IncomingMessage): Promise<[number, unknown]> {
+    const { worker } = state;
+    const [id, sub] = rest;
+    if (method === "POST" && id === undefined) {
+      const body = await readBody(request);
+      const parent = optionalString(body, "parent");
+      return [201, await worker.create({ title: stringField(body, "title"), body: stringField(body, "body"), ...(parent === undefined ? {} : { parent }) })];
+    }
+    if (id === undefined) throw new HttpError(404, "not found");
+    if (method === "GET" && sub === undefined) return [200, await worker.viewTicket(id)];
+    if (method === "PATCH" && sub === undefined) {
+      const body = await readBody(request);
+      const title = optionalString(body, "title");
+      const text = optionalString(body, "body");
+      await worker.edit(id, { ...(title === undefined ? {} : { title }), ...(text === undefined ? {} : { body: text }) });
+      return [204, undefined];
+    }
+    if (method === "POST" && sub === "comments") {
+      await worker.comment(id, stringField(await readBody(request), "body"));
+      return [204, undefined];
+    }
+    if (method === "POST" && sub === "blockers") {
+      await worker.linkBlocker(id, stringField(await readBody(request), "blocker"));
+      return [204, undefined];
+    }
+    throw new HttpError(404, "not found");
   }
 
   async function open(project: Project): Promise<void> {
@@ -255,8 +419,28 @@ export async function startDaemon(options: {
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const json = (status: number, body: unknown) => sendJson(response, status, body);
+    try {
+      await routeOrFail(request, response, json);
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      json(error.status, { error: error.message });
+    }
+  }
+
+  async function routeOrFail(request: IncomingMessage, response: ServerResponse, json: (status: number, body: unknown) => void): Promise<void> {
     const actionCall = actionPath.exec(request.url ?? "");
-    if (request.method === "GET" && request.url === "/") {
+    const [path = ""] = (request.url ?? "").split("?");
+    const [api, collection, name, kind, ...rest] = path.split("/").slice(1).map(decodeURIComponent);
+    if (api === "api" && collection === "projects" && name !== undefined && kind === "tasks") {
+      const [status, body] = await routeTask(projectNamed(name), request.method ?? "GET", rest, request);
+      if (status === 204) response.writeHead(204).end();
+      else json(status, body);
+    } else if (request.method === "POST" && api === "api" && collection === "projects" && name !== undefined && kind === "runs" && rest.length === 0) {
+      const state = projectNamed(name);
+      json(202, startRun(state, stringField(await readBody(request), "ticket")));
+    } else if (request.method === "GET" && path === "/api/runs") {
+      json(200, [...runs.values()]);
+    } else if (request.method === "GET" && request.url === "/") {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(page);
     } else if (request.method === "GET" && request.url === "/api/projects") {
@@ -303,10 +487,12 @@ export async function startDaemon(options: {
     async close() {
       closed = true;
       clearInterval(timer);
+      await Promise.all(runsDone);
       for (const state of projects.values()) {
         state.watcher?.close();
         clearTimeout(state.reloadTimer);
         state.worker.stop();
+        state.store?.close();
       }
       for (const client of sockets.clients) client.terminate();
       sockets.close();
