@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NewTicket, Ticket } from "./source.ts";
 import { applyPreStart, emitLifecycle, pluginHeaders, type LifecycleEvent, type LifecycleInfo, type PreStartInput } from "./plugin.ts";
+import { defaultPriority, type InboxItem } from "./inbox.ts";
 import { stageViews, type Workflow } from "./workflow.ts";
 
 export type RpcCall =
@@ -22,7 +23,8 @@ export type RpcCall =
   | { method: "linkBlocker"; ticketId: string; blocker: string }
   | { method: "preStart"; input: PreStartInput }
   | { method: "lifecycle"; event: LifecycleEvent; info: LifecycleInfo[LifecycleEvent] }
-  | { method: "header" };
+  | { method: "header" }
+  | { method: "priority"; items: InboxItem[] };
 export type RpcRequest = RpcCall & { id: number };
 
 export type RpcResponse =
@@ -79,6 +81,8 @@ async function handle(request: RpcRequest): Promise<unknown> {
       return emitLifecycle(workflow.plugins ?? [], request.event, request.info as never);
     case "header":
       return pluginHeaders(workflow.plugins ?? []);
+    case "priority":
+      return request.items.map((item) => (workflow.priority ?? defaultPriority)(item));
     case "comment":
       return workflow.source.comment(request.ticketId, request.body);
     case "close":

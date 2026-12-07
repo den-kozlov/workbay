@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { RpcCall, WorkerMessage } from "./worker.ts";
 import type { NewTicket, Ticket, TicketSummary } from "./source.ts";
 import type { LifecycleEvent, LifecycleInfo, PluginHeader, PreStartInput, PreStartResult } from "./plugin.ts";
+import type { InboxItem } from "./inbox.ts";
 import type { RunConfig, StageView } from "./workflow.ts";
 
 export class ProjectWorker {
@@ -117,6 +118,11 @@ export class ProjectWorker {
 
   header(): Promise<PluginHeader[]> {
     return this.call({ method: "header" }) as Promise<PluginHeader[]>;
+  }
+
+  /** The inbox priority of each item, by the workflow's `priority`. */
+  priority(items: InboxItem[]): Promise<number[]> {
+    return this.call({ method: "priority", items }) as Promise<number[]>;
   }
 
   stop(): void {

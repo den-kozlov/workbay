@@ -15,7 +15,8 @@ import { roleFor, type Role, type RoleConfig, type RunConfig, type StageView } f
 import type { LifecycleEvent, LifecycleInfo } from "./plugin.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { databaseOf, RunStore, type HistoryEntry, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
-import { branchOf, worktreeProvider, type SandboxProvider } from "./sandbox.ts";
+import { branchOf, worktreeProvider, type Env, type SandboxProvider } from "./sandbox.ts";
+import { defaultPriority, inboxOrder, type InboxItem, type InboxSection } from "./inbox.ts";
 import { claudeAgentAdapter, hookEvents, launchSettings, MalformedSettings, projectSettings, titleOf, type AgentAdapter, type ClaudeSettings, type HookEvent, type Pty, type PtySpawn, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
@@ -150,7 +151,12 @@ interface ProjectState {
   abort?: AbortController;
   /** What the last failed preflight found. */
   problems?: string[];
+  /** Failed runs and sessions by inbox item id, until a new run, a resume or the operator clears them. */
+  failures: Map<string, Failure>;
 }
+
+/** An inbox item of a failure, before the daemon adds the ticket's title and blocking count. */
+type Failure = Pick<InboxItem, "id" | "ticket" | "reason" | "since" | "url">;
 
 export type StopMode = "soft" | "hard";
 
@@ -248,6 +254,14 @@ export function verdictOf(output: string): { sound: boolean; note: string } {
   return { sound: verdict === "sound", note: note ?? "" };
 }
 
+/** Commits what an interrupted run left in its worktree, so the branch keeps it; nothing to commit is no error. */
+async function commitWip(path: string, run: string): Promise<void> {
+  const { stdout } = await execFileAsync("git", ["status", "--porcelain"], { cwd: path });
+  if (stdout.trim() === "") return;
+  await execFileAsync("git", ["add", "-A"], { cwd: path });
+  await execFileAsync("git", ["commit", "-q", "--no-verify", "-m", `WIP: interrupted run ${run}`], { cwd: path });
+}
+
 function statusOf(signal: Signal | undefined): RunStatus {
   if (signal === "COMPLETE") return "complete";
   if (signal === "NEEDS-HUMAN") return "needs-human";
@@ -300,6 +314,8 @@ export async function startDaemon(options: {
   const scopes = new Map<string, RunScope>();
   /** Ends the executors' waits on close and on a stop. */
   const wakers = new Set<() => void>();
+  /** Follow-up items the operator cleared from the inbox. */
+  const dismissed = new Set<string>();
   let closed = false;
   /** The last reading of the plan windows, for the header. */
   let limitWindows: LimitWindows | undefined;
@@ -471,6 +487,8 @@ export async function startDaemon(options: {
     };
     const store = storeOf(state);
     store.start(view);
+    // A new run is the answer to the ticket's last failure.
+    for (const [id, failure] of state.failures) if (failure.ticket === ticket) state.failures.delete(id);
     const publish = (event: RunEvent) => {
       store.record(event);
       if (event.type === "phase") view.phase = event.phase;
@@ -540,6 +558,7 @@ export async function startDaemon(options: {
     view.title = titleOf(view);
     session.hooked = false;
     session.store.reopen(view.id);
+    if (state.failures.delete(`failure:${view.id}`)) broadcast({ type: "inbox-changed" });
     launch(state, session, { settings, resume: true });
     sendStatus(session);
     return view;
@@ -763,8 +782,55 @@ export async function startDaemon(options: {
     view.waiting = false;
     view.title = titleOf(view);
     session.store.update(view.id, { status: "failed", error });
+    addFailure(projectNamed(view.project), { id: `failure:${view.id}`, ticket: view.ticket, reason: error, since: new Date().toISOString(), url: view.url });
     sendStatus(session);
     broadcast({ type: "session-changed", session: view.id });
+  }
+
+  function addFailure(state: ProjectState, failure: Failure): void {
+    state.failures.set(failure.id, failure);
+    broadcast({ type: "inbox-changed" });
+  }
+
+  /** Each project's inbox items, ordered by the project's `priority`; projects with nothing are left out. */
+  async function inbox(): Promise<InboxSection[]> {
+    const sections = await Promise.all([...projects.values()].map(inboxOf));
+    return sections.filter((section) => section.items.length > 0);
+  }
+
+  async function inboxOf(state: ProjectState): Promise<InboxSection> {
+    const project = state.project.name;
+    const byId = new Map(state.view.tickets.map((view) => [view.id, view]));
+    const withTicket = (item: Omit<InboxItem, "project" | "title" | "blocking">): InboxItem => ({
+      ...item,
+      project,
+      title: byId.get(item.ticket)?.title ?? "",
+      blocking: (byId.get(item.ticket)?.blocking ?? []).filter((id) => byId.get(id)?.state !== "closed").length,
+    });
+    const items: InboxItem[] = [];
+    for (const { view } of sessions.values()) {
+      if (view.project !== project || view.status !== "running" || !view.waiting) continue;
+      items.push(withTicket({ id: `waiting:${view.id}`, kind: "waiting", ticket: view.ticket, reason: view.lastMessage ?? "waits for input", url: view.url, since: view.startedAt }));
+    }
+    for (const failure of state.failures.values()) items.push(withTicket({ kind: "failure", ...failure }));
+    for (const view of state.view.tickets) {
+      const id = `follow-up:${project}:${view.id}`;
+      if (view.followUpOf === undefined || view.state !== "open" || dismissed.has(id)) continue;
+      items.push(withTicket({ id, kind: "follow-up", ticket: view.id, reason: `follow-up of #${view.followUpOf}`, since: view.updatedAt }));
+    }
+    // A workflow that fails to load still has an inbox, in the default order.
+    const priorities = await state.worker.priority(items).catch(() => items.map(defaultPriority));
+    return { project, items: inboxOrder(items, priorities) };
+  }
+
+  /** The operator cleared a failure or a follow-up; a waiting session clears only when it gets input. */
+  function dismiss(id: string): void {
+    const failed = [...projects.values()].find((state) => state.failures.delete(id));
+    if (failed === undefined) {
+      if (!id.startsWith("follow-up:")) throw new HttpError(404, `no item ${id} to dismiss`);
+      dismissed.add(id);
+    }
+    broadcast({ type: "inbox-changed" });
   }
 
   function sendStatus({ view, tabs }: Session): void {
@@ -857,6 +923,7 @@ export async function startDaemon(options: {
   async function executeRun(state: ProjectState, store: RunStore, view: RunView, publish: (event: RunEvent) => void, stopSignal?: AbortSignal): Promise<Ending> {
     const run = view.id;
     publish({ type: "run-start", run, ticket: view.ticket, role: view.role });
+    let env: Env | undefined;
     try {
       const config = await state.worker.runConfig();
       const role = config.roles?.implementer;
@@ -865,7 +932,7 @@ export async function startDaemon(options: {
       if (template === undefined) throw new Error("workflow.prompts.implement is not set");
 
       publish({ type: "phase", run, phase: "create" });
-      const env = await sandbox.create({ project: state.project.name, repo: state.project.path, id: view.ticket, prepare: config.prepare ?? [] });
+      env = await sandbox.create({ project: state.project.name, repo: state.project.path, id: view.ticket, prepare: config.prepare ?? [] });
       view.branch = env.branch;
       store.update(run, { worktree: env.path, branch: env.branch });
 
@@ -894,8 +961,11 @@ export async function startDaemon(options: {
       return ending;
     } catch (error) {
       view.status = "failed";
-      const message = (error as Error).message;
+      let message = (error as Error).message;
+      // The worktree stays; the work the run left in it goes on its branch for the operator to pick up.
+      if (env !== undefined) await commitWip(env.path, run).catch((wip: unknown) => (message += `; the WIP commit failed: ${(wip as Error).message}`));
       store.update(run, { status: "failed", ended_at: new Date().toISOString(), error: message });
+      addFailure(state, { id: `failure:${run}`, ticket: view.ticket, reason: message, since: new Date().toISOString() });
       publish({ type: "run-end", run, status: "failed", error: message });
       return {};
     }
@@ -970,6 +1040,7 @@ export async function startDaemon(options: {
       polled: false,
       stages: {},
       settled: new Set(),
+      failures: new Map(),
     };
     projects.set(project.path, state);
     await restoreSessions(state);
@@ -1117,6 +1188,11 @@ export async function startDaemon(options: {
       json(200, executorView(projectNamed(name)));
     } else if (request.method === "GET" && path === "/api/header") {
       json(200, await header());
+    } else if (request.method === "GET" && path === "/api/inbox") {
+      json(200, await inbox());
+    } else if (request.method === "POST" && api === "api" && collection === "inbox" && name !== undefined && kind === "dismiss" && rest.length === 0) {
+      dismiss(name);
+      json(200, {});
     } else if (request.method === "GET" && path === "/api/runs") {
       json(200, [...runs.values()]);
     } else if (request.method === "POST" && path === "/api/hooks") {

@@ -226,3 +226,18 @@ export default defineWorkflow({
   assert.equal(await section.locator(".executor-status").textContent(), "executor: stopped");
   await page.close();
 });
+
+test("the Inbox tab lists items by project with their ticket; a click on a ticket's item selects it in the tree", async () => {
+  await stand.addProject(
+    await stand.makeProject("rho", [ticket("1", "Root"), { ...ticket("2", "Leftover"), body: "Follow-up of #1." }]),
+  );
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const item = page.locator('#inbox section[data-inbox="rho"] .item');
+  await item.waitFor();
+  assert.equal(await page.locator("#inbox-tab").textContent(), "Inbox");
+  assert.deepEqual(await item.locator("div").allTextContents(), ["#2 Leftover", "follow-up · follow-up of #1"]);
+
+  await item.click();
+  await page.locator('section[data-project="rho"] .node.sel[data-id="2"]').waitFor();
+});
