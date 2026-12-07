@@ -14,6 +14,7 @@ export type TaskOperation =
 
 /** What a run may write to: its own ticket and the follow-ups it created. Reads are open, as the agent reads the parent and blockers. */
 export interface RunScope {
+  run: string;
   ticket: string;
   created: Set<string>;
 }

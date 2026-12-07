@@ -10,6 +10,7 @@ import { chromium } from "playwright";
 import type { AgentOutcome, AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
 import type { InboxItem, InboxSection } from "../src/inbox.ts";
+import type { HistoryEntry } from "../src/runs.ts";
 import type { Ticket } from "../src/source.ts";
 import { makeHome } from "./stand.ts";
 
@@ -51,6 +52,7 @@ class AskingRunner implements AgentRunner {
 
 let daemon: Daemon;
 let repo: string;
+let home: string;
 const runner = new AskingRunner();
 
 before(async () => {
@@ -67,7 +69,8 @@ before(async () => {
   await git(repo, "config", "user.email", "t@t");
   await git(repo, "add", ".gitignore");
   await git(repo, "commit", "-q", "-m", "init");
-  daemon = await startDaemon({ home: await makeHome(), pollMs: 50, runner });
+  home = await makeHome();
+  daemon = await startDaemon({ home, pollMs: 50, runner });
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
 });
 after(() => daemon.close());
@@ -160,4 +163,28 @@ test("on the page the card shows the question; an option sent back to triage mov
   }
   assert.equal(await stage(), "needs-triage");
   assert.equal((await view()).comments.at(-1)?.body, "**Answer:** GraphQL");
+});
+
+test("after a restart the open question is back in the inbox; the ticket's history lists the question and the answer", async () => {
+  runner.prompts = [];
+  await run();
+  await daemon.close();
+  daemon = await startDaemon({ home, pollMs: 50, runner });
+  const item = await questionItem();
+  assert.equal(item?.reason, "Which API?");
+  assert.deepEqual(item?.question, { question: "Which API?", steps: ["Read the docs", "Tried REST"], options: ["REST", "GraphQL"], recommended: "REST" });
+  const answered = await fetch(`${daemon.url}/api/inbox/${encodeURIComponent(item!.id)}/answer`, { method: "POST", body: JSON.stringify({ answer: "REST", to: "agent" }) });
+  assert.equal(answered.status, 200);
+  const history = (await (await fetch(`${daemon.url}/api/projects/sigma/tickets/3/history`)).json()) as HistoryEntry[];
+  const dialog = history.filter((entry) => entry.kind === "question" || entry.kind === "answer");
+  assert.deepEqual(
+    dialog.slice(0, 2).map(({ kind, type, status }) => ({ kind, type, status })),
+    [
+      { kind: "answer", type: "REST", status: "agent" },
+      { kind: "question", type: "Which API?", status: "answered" },
+    ],
+  );
+  assert.equal(dialog.length, 6);
+  await run();
+  assert.match(runner.prompts.at(-1)!, /The operator answered: REST$/);
 });

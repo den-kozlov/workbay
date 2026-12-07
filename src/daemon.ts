@@ -162,10 +162,8 @@ interface ProjectState {
   problems?: string[];
   /** Failed runs and sessions by inbox item id, until a new run, a resume or the operator clears them. */
   failures: Map<string, Failure>;
-  /** The open question of each ticket, by ticket id, until the operator answers it. */
+  /** The open question of each ticket, by ticket id, until the operator answers it; SQLite keeps the dialog. */
   questions: Map<string, Question & { since: string }>;
-  /** The question and the operator's answer, by ticket id, for the brief of the ticket's next run. */
-  answers: Map<string, string>;
   /** The flags of each ticket's last flagged run, by ticket id, until the operator dismisses them. */
   flagged: Map<string, { flags: string[]; since: string }>;
   /** Tickets that took `maxFixRuns` fix runs: the executor leaves them to the operator. */
@@ -532,7 +530,7 @@ export async function startDaemon(options: {
       broadcast({ type: "run-event", project: state.project.name, event });
     };
     runs.set(view.id, view);
-    scopes.set(view.id, { ticket, created: new Set() });
+    scopes.set(view.id, { run: view.id, ticket, created: new Set() });
     const done = executeRun(state, store, view, publish, signal).finally(() => {
       if (view.status === "complete" || view.status === "needs-human") state.settled.add(ticket);
       runs.delete(view.id);
@@ -635,11 +633,12 @@ export async function startDaemon(options: {
     return (state.store ??= new RunStore(state.project.path));
   }
 
-  /** The sessions of the project's SQLite; the ones the last daemon left running died with it. */
+  /** The sessions and open questions of the project's SQLite; the sessions the last daemon left running died with it. */
   async function restoreSessions(state: ProjectState): Promise<void> {
     if (!existsSync(databaseOf(state.project.path))) return;
     const store = storeOf(state);
     store.closeOrphans(new Date().toISOString());
+    for (const { ticket, ...question } of store.openQuestions()) state.questions.set(ticket, question);
     for (const row of store.sessions()) {
       if (sessions.has(row.id)) continue;
       const view: SessionView = {
@@ -880,8 +879,10 @@ export async function startDaemon(options: {
     return { project, items: inboxOrder(items, priorities) };
   }
 
-  function ask(state: ProjectState, ticket: string, question: Question): void {
-    state.questions.set(ticket, { ...question, since: new Date().toISOString() });
+  function ask(state: ProjectState, ticket: string, run: string | undefined, question: Question): void {
+    const since = new Date().toISOString();
+    storeOf(state).ask(ticket, run, question, since);
+    state.questions.set(ticket, { ...question, since });
     broadcast({ type: "inbox-changed" });
   }
 
@@ -893,7 +894,7 @@ export async function startDaemon(options: {
     if (!state.questions.has(ticket)) {
       const question: Question = { question: signalQuestion ?? "the run ended with NEEDS-HUMAN", steps: [], options: [] };
       await state.worker.comment(ticket, shortQuestion(question));
-      ask(state, ticket, question);
+      ask(state, ticket, run, question);
     }
     await commitWip(path, `WIP: run ${run} asked the human`);
     const { executor } = await state.worker.runConfig();
@@ -914,8 +915,8 @@ export async function startDaemon(options: {
     const { executor } = await state.worker.runConfig();
     await state.worker.comment(ticket, `**Answer:** ${text}`);
     await state.worker.transition(ticket, to === "agent" ? (executor?.ready ?? "ready-for-agent") : (executor?.triage ?? "needs-triage"));
+    storeOf(state).answer(ticket, text, to, new Date().toISOString());
     state.questions.delete(ticket);
-    state.answers.set(ticket, `## The operator's answer\n\nYou asked: ${question.question}\n\nThe operator answered: ${text}`);
     state.settled.delete(ticket);
     broadcast({ type: "inbox-changed" });
     await state.polling;
@@ -1068,8 +1069,8 @@ export async function startDaemon(options: {
       const agentEnv = { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket, WORKBAY_RUN: run };
       const { note, ...options } = await startOptions(state, "implementer", role, agentEnv, ticket);
       publish({ type: "agent-start", run, role: view.role, model: options.model, ...(note === undefined ? {} : { note }) });
-      const answer = state.answers.get(view.ticket);
-      state.answers.delete(view.ticket);
+      const dialog = store.takeAnswer(view.ticket);
+      const answer = dialog === undefined ? undefined : `## The operator's answer\n\nYou asked: ${dialog.question}\n\nThe operator answered: ${dialog.answer}`;
       const largeChange = config.executor?.largeChange ?? defaultLargeChange;
       const brief = template.replaceAll("{{TICKET}}", view.ticket).replaceAll("{{VERIFICATION}}", planText(plan)).replaceAll("{{AUTONOMY}}", autonomyBrief(largeChange));
       const prompt = answer === undefined ? brief : `${brief}\n\n${answer}`;
@@ -1143,7 +1144,7 @@ export async function startDaemon(options: {
     }
     if (operation.op === "needs-human") {
       const { op, id, ...question } = operation;
-      ask(state, id, question);
+      ask(state, id, scope?.run, question);
     }
     return result;
   }
@@ -1210,7 +1211,6 @@ export async function startDaemon(options: {
       settled: new Set(),
       failures: new Map(),
       questions: new Map(),
-      answers: new Map(),
       flagged: new Map(),
       looping: new Map(),
       loopBase: new Map(),
