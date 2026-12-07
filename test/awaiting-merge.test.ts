@@ -8,7 +8,7 @@ import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
 import type { InboxSection } from "../src/inbox.ts";
 import type { Ticket } from "../src/source.ts";
-import { makeHome, makeProject } from "./stand.ts";
+import { makeHome, makeProject, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const git = (cwd: string, ...args: string[]) => exec("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd });
@@ -76,14 +76,6 @@ class ScriptedRunner implements AgentRunner {
 const daemons: Daemon[] = [];
 after(() => Promise.all(daemons.map((daemon) => daemon.close())));
 
-async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
-  for (let tries = 0; tries < 1000; tries++) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail(`timed out waiting for ${what}`);
-}
-
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function stand() {
@@ -112,7 +104,7 @@ async function stand() {
     start: () => executor("start"),
     async stop(mode: "soft" | "hard") {
       await executor("stop", { mode });
-      await until(async () => !(await running()), "the executor stopped");
+      await until(async () => !(await running()));
     },
     async restart() {
       await daemon.close();
@@ -139,7 +131,7 @@ for (const block of ["review", "gates"] as const) {
     const { runner, start, ticket } = await stand();
     runner.block = block;
     await start();
-    await until(async () => (await ticket()).state === "closed", "ticket 1 closed after its fix run");
+    await until(async () => (await ticket()).state === "closed");
     assert.equal(runner.implemented, 2);
     assert.equal(runner.merges, 1);
   });
@@ -149,7 +141,7 @@ test("NEEDS-HUMAN whose move to the human stage failed: the ticket waits for the
   const { runner, start, restart, ticket, inbox, post } = await stand();
   runner.signal = "NEEDS-HUMAN";
   await start();
-  await until(async () => (await ticket()).comments.some((comment) => comment.body.startsWith("**Merged, left open")), "the branch merged, the ticket left open");
+  await until(async () => (await ticket()).comments.some((comment) => comment.body.startsWith("**Merged, left open")));
   await pause(300);
   assert.equal(runner.implemented, 1, "not taken before the restart");
 
@@ -162,7 +154,7 @@ test("NEEDS-HUMAN whose move to the human stage failed: the ticket waits for the
   assert.ok(question !== undefined);
   runner.signal = "COMPLETE";
   assert.equal((await post(`/api/inbox/${encodeURIComponent(question.id)}/answer`, { answer: "Blue", to: "agent" })).status, 200);
-  await until(() => runner.implemented === 2, "the answered ticket taken again");
+  await until(() => runner.implemented === 2);
 });
 
 test("a branch the merger failed on merges after a restart without a new implementer run", async () => {
@@ -180,7 +172,7 @@ test("a branch the merger failed on merges after a restart without a new impleme
   await restart();
   runner.mergerWorks = true;
   await start();
-  await until(async () => (await ticket()).state === "closed", "ticket 1 merged and closed");
+  await until(async () => (await ticket()).state === "closed");
   assert.equal(runner.implemented, 1);
   assert.equal(runner.merges, 2);
 });
@@ -198,7 +190,7 @@ test("a hard stop before the merge: the next start merges the branch without an 
 
   runner.mergerWorks = true;
   await start();
-  await until(async () => (await ticket()).state === "closed", "ticket 1 merged and closed");
+  await until(async () => (await ticket()).state === "closed");
   assert.equal(runner.implemented, 1);
 });
 
@@ -206,7 +198,7 @@ test("the merger fails twice: a merge failed item, kept across a restart; its di
   const { runner, start, stop, restart, ticket, mergeFailure, post } = await stand();
   runner.mergerWorks = false;
   await start();
-  await until(async () => (await mergeFailure()) !== undefined, "the merge failed item");
+  await until(async () => (await mergeFailure()) !== undefined);
   await pause(300);
   assert.equal(runner.merges, 2, "no third attempt before the dismissal");
   await stop("soft");
@@ -218,7 +210,7 @@ test("the merger fails twice: a merge failed item, kept across a restart; its di
   assert.equal((await post(`/api/inbox/${encodeURIComponent(item.id)}/dismiss`)).status, 200);
   assert.equal(await mergeFailure(), undefined);
   await start();
-  await until(async () => (await ticket()).state === "closed", "ticket 1 merged and closed");
+  await until(async () => (await ticket()).state === "closed");
   assert.equal(runner.merges, 3);
   assert.equal(runner.implemented, 1);
 });
@@ -227,9 +219,9 @@ test("the operator merges an awaiting branch by hand: the ticket closes without 
   const { repo, runner, start, ticket, mergeFailure } = await stand();
   runner.mergerWorks = false;
   await start();
-  await until(async () => (await mergeFailure()) !== undefined, "the merge failed item");
+  await until(async () => (await mergeFailure()) !== undefined);
   await git(repo, "merge", "-q", "--no-ff", "workbay/ticket-1", "-m", "by hand");
-  await until(async () => (await ticket()).state === "closed", "ticket 1 closed");
+  await until(async () => (await ticket()).state === "closed");
   assert.equal(runner.merges, 2);
   assert.equal(runner.implemented, 1);
 });
@@ -238,8 +230,8 @@ test("the operator deletes an awaiting branch: the ticket is ready for a fix run
   const { home, repo, runner, start, mergeFailure } = await stand();
   runner.mergerWorks = false;
   await start();
-  await until(async () => (await mergeFailure()) !== undefined, "the merge failed item");
+  await until(async () => (await mergeFailure()) !== undefined);
   await git(repo, "worktree", "remove", "--force", join(home, "worktrees", "omega", "1"));
   await git(repo, "branch", "-q", "-D", "workbay/ticket-1");
-  await until(() => runner.implemented === 2, "the fix run");
+  await until(() => runner.implemented === 2);
 });
