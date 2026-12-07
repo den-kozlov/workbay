@@ -14,7 +14,7 @@ import type { Comment, Ticket, TicketSummary } from "./source.ts";
 import { roleFor, type Role, type RoleConfig, type RunConfig, type StageView } from "./workflow.ts";
 import type { LifecycleEvent, LifecycleInfo } from "./plugin.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
-import { RunStore, type HistoryEntry, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
+import { databaseOf, RunStore, type HistoryEntry, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { branchOf, worktreeProvider, type SandboxProvider } from "./sandbox.ts";
 import { claudeAgentAdapter, hookEvents, launchSettings, MalformedSettings, projectSettings, titleOf, type AgentAdapter, type ClaudeSettings, type HookEvent, type Pty, type PtySpawn, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
@@ -381,6 +381,12 @@ export async function startDaemon(options: {
     return [...sessions.values()].find(({ view }) => view.project === project && view.ticket === ticket && view.status === "running");
   }
 
+  /** One active HITL session per ticket. */
+  function refuseSecondSession(project: string, ticket: string): void {
+    const running = activeSession(project, ticket);
+    if (running !== undefined) throw new HttpError(409, `ticket ${ticket} already has an active session: ${running.view.url}`);
+  }
+
   function withSubstate(state: ProjectState, view: TicketView): TicketView {
     if (hasActiveRun(state.project.name, view.id)) return { ...view, substate: "⚙ run" };
     if (activeSession(state.project.name, view.id) !== undefined) return { ...view, substate: "▶ session" };
@@ -469,8 +475,7 @@ export async function startDaemon(options: {
 
   async function startSession(state: ProjectState, ticket: string, action: StageView["actions"][number]): Promise<SessionView> {
     const project = state.project.name;
-    const running = activeSession(project, ticket);
-    if (running !== undefined) throw new HttpError(409, `ticket ${ticket} already has an active session: ${running.view.url}`);
+    refuseSecondSession(project, ticket);
     const cwd = await sessionCwd(state, ticket, action.cwd);
     const settings = await sessionSettings(cwd);
     const id = randomUUID();
@@ -505,8 +510,7 @@ export async function startDaemon(options: {
   async function resumeSession(session: Session): Promise<SessionView> {
     const { view } = session;
     if (view.status === "running") throw new HttpError(409, `session ${view.id} is still running`);
-    const running = activeSession(view.project, view.ticket);
-    if (running !== undefined) throw new HttpError(409, `ticket ${view.ticket} already has an active session: ${running.view.url}`);
+    refuseSecondSession(view.project, view.ticket);
     const state = projectNamed(view.project);
     const settings = await sessionSettings(session.cwd);
     view.status = "running";
@@ -560,7 +564,7 @@ export async function startDaemon(options: {
 
   /** The sessions of the project's SQLite; the ones the last daemon left running died with it. */
   async function restoreSessions(state: ProjectState): Promise<void> {
-    if (!existsSync(join(state.project.path, ".workbay", "state", "workbay.db"))) return;
+    if (!existsSync(databaseOf(state.project.path))) return;
     const store = storeOf(state);
     store.closeOrphans(new Date().toISOString());
     for (const row of store.sessions()) {
