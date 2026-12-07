@@ -6,6 +6,9 @@ import type { LifecycleEvent, LifecycleInfo, PluginHeader, PreStartInput, PreSta
 import type { InboxItem } from "./inbox.ts";
 import type { RunConfig, StageView } from "./workflow.ts";
 
+/** How long a call whose send failed waits for the worker's exit before it rejects with the send error. */
+const sendFailureGraceMs = 5_000;
+
 export class ProjectWorker {
   private readonly child: ChildProcess;
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
@@ -50,11 +53,15 @@ export class ProjectWorker {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      // With a callback, a send to a child whose channel already closed rejects this call instead of an uncaught 'error'.
+      // With a callback, a send to a child whose channel already closed fails here instead of an uncaught 'error'.
+      // A closed channel usually means the worker is exiting: the call stays pending so the exit handler rejects it
+      // with the exit code; a worker that lives on past the grace gets the send error instead.
       this.child.send({ ...request, id }, (error) => {
         if (error === null) return;
-        this.pending.delete(id);
-        reject(error);
+        setTimeout(() => {
+          if (!this.pending.delete(id)) return;
+          reject(error);
+        }, sendFailureGraceMs).unref();
       });
     });
   }
