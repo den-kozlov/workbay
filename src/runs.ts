@@ -3,12 +3,14 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Signal } from "./agent-runner.ts";
+import type { ReportItem } from "./verification.ts";
 
 export type RunStatus = "running" | "complete" | "needs-human" | "incomplete" | "failed";
 
 export type RunEvent =
   | { type: "run-start"; run: string; ticket: string; role: string }
   | { type: "phase"; run: string; phase: "create" | "agent" }
+  | { type: "flag"; run: string; flag: string }
   | { type: "agent-start"; run: string; role: string; model: string; note?: string }
   | { type: "agent-end"; run: string; signal?: Signal; question?: string }
   | { type: "agent-commits"; run: string; commits: string[] }
@@ -26,6 +28,8 @@ export interface RunView {
   /** A plugin's line on the agent row. */
   note?: string;
   branch?: string;
+  /** Warnings raised before the agent started, e.g. "no verification plan". */
+  flags?: string[];
   startedAt: string;
 }
 
@@ -79,9 +83,9 @@ export class RunStore {
         seq INTEGER PRIMARY KEY AUTOINCREMENT, run TEXT NOT NULL, at TEXT NOT NULL, event TEXT NOT NULL
       );
     `);
-    // A database made before sessions has no log column, one made before resume no cwd.
+    // A database made before sessions has no log column, one made before resume no cwd, one before verification no verification.
     const columns = this.db.prepare("SELECT name FROM pragma_table_info('runs')").all() as { name: string }[];
-    for (const column of ["log", "cwd"]) if (!columns.some(({ name }) => name === column)) this.db.exec(`ALTER TABLE runs ADD COLUMN ${column} TEXT`);
+    for (const column of ["log", "cwd", "verification"]) if (!columns.some(({ name }) => name === column)) this.db.exec(`ALTER TABLE runs ADD COLUMN ${column} TEXT`);
   }
 
   /** Runs and sessions still marked running died with the last daemon: they are closed as failed. */
@@ -111,6 +115,14 @@ export class RunStore {
     }));
   }
 
+  /** The verification report of the ticket's latest run that gave one. */
+  verificationReport(ticket: string): ReportItem[] | undefined {
+    const row = this.db
+      .prepare("SELECT verification FROM runs WHERE ticket = ? AND verification IS NOT NULL ORDER BY started_at DESC LIMIT 1")
+      .get(ticket) as { verification: string } | undefined;
+    return row === undefined ? undefined : (JSON.parse(row.verification) as ReportItem[]);
+  }
+
   /** A resumed session runs again under its own row. */
   reopen(id: string): void {
     this.db.prepare("UPDATE runs SET status = 'running', ended_at = NULL, error = NULL WHERE id = ?").run(id);
@@ -129,7 +141,7 @@ export class RunStore {
       .run(session.id, session.project, session.ticket, session.action, session.status, session.startedAt, session.log, session.cwd);
   }
 
-  update(id: string, fields: Partial<Record<"worktree" | "branch" | "session_id" | "signal" | "question" | "diff" | "error" | "status" | "ended_at", string>>): void {
+  update(id: string, fields: Partial<Record<"worktree" | "branch" | "session_id" | "signal" | "question" | "diff" | "error" | "status" | "ended_at" | "verification", string>>): void {
     const entries = Object.entries(fields);
     if (entries.length === 0) return;
     this.db

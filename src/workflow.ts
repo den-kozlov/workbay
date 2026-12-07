@@ -51,11 +51,13 @@ export interface Workflow {
   roles?: Partial<Record<Role, RoleConfig>>;
   /**
    * Prompt templates by step; `{{TICKET}}` stands for the ticket id, `{{TICKETS}}` in `plan` for the ready tickets as JSON,
-   * `{{BRANCHES}}` in `merge` for the branches to merge as JSON, `{{GATES}}` in `review` and `merge` for the gates.
+   * `{{BRANCHES}}` in `merge` for the branches to merge as JSON, `{{GATES}}` in `review` and `merge` for the gates,
+   * `{{VERIFICATION}}` in `implement` for the ticket's verification plan (its acceptance criteria and `## Verification`);
+   * the implementer reports it as `<verification-report>[{"item","result","evidence"}]</verification-report>`.
    * Without `review` the branches go to the merger unreviewed; without `merge` they stay to the operator.
    */
   prompts?: { plan?: string; implement?: string; review?: string; merge?: string };
-  /** The project's checks (`npm test`), which the reviewer and the merger run. */
+  /** The project's checks (`npm test`): the base verification, run on each branch before merge; a failure blocks it. */
   gates?: string[];
   /** Shell commands run in a new worktree before the agent starts. */
   prepare?: string[];

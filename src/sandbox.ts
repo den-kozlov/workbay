@@ -5,6 +5,7 @@ import { access, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { AgentOutcome } from "./agent-runner.ts";
+import { verificationReportOf, type ReportItem } from "./verification.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -20,6 +21,8 @@ export interface Artifacts {
   /** Subjects of the commits made on the branch during the run, oldest first. */
   commits: string[];
   outcome: AgentOutcome;
+  /** The agent's `<verification-report>`, when it gave a readable one. */
+  verificationReport?: ReportItem[];
 }
 
 export interface Env {
@@ -81,7 +84,8 @@ export function worktreeProvider(root: string): SandboxProvider {
         async collect(outcome) {
           const diff = (await execFileAsync("git", ["diff", base, "HEAD"], { cwd: path })).stdout;
           const log = (await execFileAsync("git", ["log", "--reverse", "--format=%s", `${base}..HEAD`], { cwd: path })).stdout;
-          return { diff, commits: log.split("\n").filter((line) => line !== ""), outcome };
+          const verificationReport = verificationReportOf(outcome.output);
+          return { diff, commits: log.split("\n").filter((line) => line !== ""), outcome, ...(verificationReport === undefined ? {} : { verificationReport }) };
         },
         async destroy() {
           await git("worktree", "remove", "--force", path);

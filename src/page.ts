@@ -484,6 +484,17 @@ function drawPanel(context) {
     history.append(el("div", "entry", [entry.kind, entry.type, entry.status, times].join(" · ")));
   }
 
+  const verification = el("section", "verification");
+  verification.append(el("h2", "", "Verification"));
+  for (const flag of context.verification.flags) verification.append(el("div", "flag", "⚠ " + flag));
+  for (const criterion of context.verification.criteria) {
+    verification.append(el("div", "criterion" + (criterion.checked ? " checked" : ""), (criterion.checked ? "☑ " : "☐ ") + criterion.text));
+  }
+  if (context.verification.section) verification.append(el("p", "plan", context.verification.section));
+  for (const entry of context.verification.report ?? []) {
+    verification.append(el("div", "report " + entry.result, [entry.result, entry.item, entry.evidence].join(" · ")));
+  }
+
   const heading = el("h1");
   heading.append(el("span", "num", "#" + ticket.id + " "), el("span", "title", ticket.title));
   const resume = el("button", "resume", "Resume");
@@ -507,6 +518,7 @@ function drawPanel(context) {
     el("p", "body", ticket.body),
     links("blocked-by", "Blocked by", context.blockedBy),
     links("blocking", "Blocks", context.blocking),
+    verification,
     comments,
     history,
   );
