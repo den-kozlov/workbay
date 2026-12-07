@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workbay: task tree</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Plan: one screen, three zones — "Now" strip on top, tree on the left, context/inbox on the right. Cool neutrals, deep teal accent; statuses carry their own semantic colors. */
+:root{--bg:#f4f6f7;--panel:#ffffff;--ink:#17202a;--muted:#5f6b76;--line:#d9dfe3;--accent:#0f6e73;--accent-ink:#ffffff;--soft:#e3eff0;--ok:#2f8a4c;--warn:#b97a0b;--bad:#c23b3b;--info:#3a63b8;--wait:#8a4fb3;--font:"IBM Plex Sans",system-ui,sans-serif;--mono:"IBM Plex Mono",ui-monospace,monospace;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#121619;--panel:#1a2024;--ink:#e6eaed;--muted:#97a3ad;--line:#2b343a;--accent:#4fb3b8;--accent-ink:#0b1a1b;--soft:#1f3133;--ok:#5fc07c;--warn:#e0a63a;--bad:#e36a6a;--info:#7a9ee6;--wait:#b78ad9;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#121619;--panel:#1a2024;--ink:#e6eaed;--muted:#97a3ad;--line:#2b343a;--accent:#4fb3b8;--accent-ink:#0b1a1b;--soft:#1f3133;--ok:#5fc07c;--warn:#e0a63a;--bad:#e36a6a;--info:#7a9ee6;--wait:#b78ad9;color-scheme:dark}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:14px/1.45 var(--font);display:flex;flex-direction:column;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:6px;padding:3px 9px;cursor:pointer}
+button:hover{border-color:var(--accent)}button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.mono{font-family:var(--mono);font-size:12px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.tabbar{display:flex;align-items:center;gap:12px;padding:6px 16px;background:var(--panel);border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+.tabbar .tab{display:inline-flex;align-items:center;gap:8px;background:var(--bg);border:1px solid var(--line);border-bottom:none;border-radius:8px 8px 0 0;padding:5px 12px;color:var(--ink);margin-bottom:-7px}
+.tabbar .tab b{font-weight:600}
+.tabbar .note{margin-left:auto}
+</style>
+<div class="tabbar">
+  <span>Browser tab:</span>
+  <span class="tab" id="tabtitle"><span>●</span><b>Workbay</b></span>
+  <span class="note">W8 prototype · sample data modeled on screeps-nexus-rust and castle-keep</span>
+</div>
+
+<style>
+.now{display:flex;gap:10px;padding:10px 16px;overflow-x:auto;border-bottom:1px solid var(--line);background:var(--panel);align-items:stretch}
+.now h2{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0;writing-mode:vertical-rl;transform:rotate(180deg);align-self:center}
+.sess{min-width:220px;border:1px solid var(--line);border-left-width:4px;border-radius:8px;padding:8px 10px;background:var(--bg);cursor:pointer;display:flex;flex-direction:column;gap:3px}
+.sess:hover{border-color:var(--accent)}
+.sess .who{font-size:11px;color:var(--muted);display:flex;justify-content:space-between}
+.sess .t{font-weight:600}
+.sess .st{font-size:12px}
+.sess.pty{border-left-color:var(--info)}.sess.sdk{border-left-color:var(--accent)}
+.sess.waiting{border-left-color:var(--wait);background:color-mix(in srgb,var(--wait) 10%,var(--bg))}
+.sess.failed{border-left-color:var(--bad)}
+.sess .pulse{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--wait);animation:p 1.2s infinite}
+@keyframes p{50%{opacity:.3}}
+</style>
+<section class="now" id="now"><h2>Now</h2></section>
+
+<style>
+.main{display:grid;grid-template-columns:minmax(380px,1fr) minmax(360px,520px);flex:1;min-height:0}
+.tree{overflow:auto;padding:10px 16px 24px}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+.toolbar .sp{flex:1}
+.toolbar .on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.proj{margin-bottom:14px}
+.proj>h3{font-size:13px;margin:10px 0 6px;display:flex;gap:8px;align-items:center}
+.proj>h3 .cnt{color:var(--muted);font-weight:400}
+.proj>h3 .dot{width:10px;height:10px;border-radius:3px;display:inline-block}
+.node{display:flex;align-items:flex-start;gap:8px;padding:5px 8px;border-radius:6px;cursor:pointer;position:relative}
+.node:hover{background:var(--soft)}
+.node.sel{background:var(--soft);outline:1px solid var(--accent)}
+.node.dim{opacity:.45}
+.node .tog{width:14px;color:var(--muted);flex:none;font-family:var(--mono)}
+.node .num{color:var(--muted);font-family:var(--mono);font-size:12px;flex:none;width:36px}
+.node .title{flex:1;min-width:0}
+.node .title .t{display:block}
+.node .meta{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}
+.pill{font-size:11px;padding:0 7px;border-radius:999px;border:1px solid var(--line);line-height:18px;white-space:nowrap}
+.pill.stage{border-color:transparent;color:#fff}
+.pill.s-triage{background:var(--warn)}.pill.s-ready{background:var(--accent)}.pill.s-prog{background:var(--info)}.pill.s-human{background:var(--wait)}.pill.s-done{background:var(--ok)}.pill.s-map{background:#6b5b95}.pill.s-spec{background:#55616b}
+.pill.block{color:var(--bad);border-color:var(--bad)}
+.pill.blocks{color:var(--muted)}
+.pill.sub{color:var(--ink);background:var(--bg)}
+.pill.sub.wait{border-color:var(--wait);color:var(--wait)}.pill.sub.run{border-color:var(--accent);color:var(--accent)}.pill.sub.fail{border-color:var(--bad);color:var(--bad)}
+/* Hover changes nothing in layout. The action bar is a fixed-height strip under the selected row only. */
+.node.sel{border-radius:6px 6px 0 0}
+.actbar{height:34px;box-sizing:border-box;display:flex;gap:6px;align-items:center;padding:0 8px 0 58px;background:var(--soft);border:1px solid var(--accent);border-top:none;border-radius:0 0 6px 6px;margin:0 -1px 2px;animation:slide .14s ease-out;transform-origin:top}
+@keyframes slide{from{height:0;opacity:0}to{height:34px;opacity:1}}
+.actbar button{padding:2px 9px;font-size:12px;background:var(--panel)}
+.actbar .hint{margin-left:auto;font-size:11px;color:var(--muted)}
+.kids{margin-left:22px;border-left:1px dashed var(--line);padding-left:6px}
+.edge{position:absolute;left:-2px;top:0;bottom:0;width:3px;border-radius:2px;background:var(--bad);opacity:.6}
+</style>
+<style>
+.side{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.side .tabs{display:flex;border-bottom:1px solid var(--line)}
+.side .tabs button{border:none;border-radius:0;padding:10px 14px;border-bottom:2px solid transparent;color:var(--muted)}
+.side .tabs button.on{color:var(--ink);border-bottom-color:var(--accent)}
+.side .tabs .badge{background:var(--bad);color:#fff;border-radius:999px;font-size:11px;padding:0 6px;margin-left:6px}
+.pane{overflow:auto;padding:14px 16px 24px;flex:1}
+.crumb{font-size:12px;color:var(--muted);display:flex;gap:6px;flex-wrap:wrap}
+.crumb a{color:var(--accent);cursor:pointer;text-decoration:none}
+.here{margin:10px 0;padding:10px 12px;border-radius:8px;background:var(--soft);border-left:4px solid var(--accent)}
+.here .l{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.here .q{margin-top:4px}
+h1.tt{font-size:17px;margin:6px 0 4px;text-wrap:balance}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0}
+.sec{margin-top:16px}.sec h4{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 6px}
+.body p{margin:4px 0;max-width:65ch}
+.ac li{list-style:none;margin:2px 0}.ac{padding:0;margin:0}
+.ac .done::before{content:"☑ ";color:var(--ok)}.ac .todo::before{content:"☐ ";color:var(--muted)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;font-size:13px}
+.kv b{font-weight:500;color:var(--muted)}
+.cm{border-top:1px solid var(--line);padding:8px 0}
+.cm .h{font-size:12px;color:var(--muted);display:flex;justify-content:space-between}
+.cm.agent .h::before{content:"🤖 "}
+.hist li{font-size:13px;margin:3px 0}.hist{padding-left:18px;margin:0}
+.inbox .grp h4{font-size:12px;margin:14px 0 6px;display:flex;gap:8px;align-items:center}
+.item{border:1px solid var(--line);border-left-width:4px;border-radius:8px;padding:10px 12px;margin-bottom:8px;background:var(--bg)}
+.item.k-wait{border-left-color:var(--wait)}.item.k-q{border-left-color:var(--info)}.item.k-fail{border-left-color:var(--bad)}.item.k-fu{border-left-color:var(--warn)}
+.item .h{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted)}
+.item .t{font-weight:600;margin:3px 0}
+.item .opts{display:flex;flex-direction:column;gap:4px;margin:8px 0}
+.item .opts button{text-align:left;padding:5px 9px}
+.item .opts button.rec{border-color:var(--accent)}
+.item .opts button.rec::after{content:" · agent's pick";color:var(--muted);font-size:12px}
+.item .foot{display:flex;gap:6px;flex-wrap:wrap}
+.item .foot .pri{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.item .why{font-size:12px;color:var(--muted);margin-top:4px}
+.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
+.toast.show{opacity:1}
+@media (max-width:900px){.main{grid-template-columns:1fr}.side{border-left:none;border-top:1px solid var(--line)}}
+</style>
+<div class="main">
+  <div class="tree">
+    <div class="toolbar">
+      <button id="fFocus" title="Only tickets with an active session, and their parent chains">Focus: my sessions</button>
+      <button id="fBlocked">Hide blocked</button>
+      <button id="fDone">Show closed</button>
+      <span class="sp"></span>
+      <span class="mono" id="legend">● stage · ⛔ blocker · ▶ session · ⚙ run</span>
+    </div>
+    <div id="treeRoot"></div>
+  </div>
+  <aside class="side">
+    <div class="tabs">
+      <button id="tabCtx" class="on">Ticket</button>
+      <button id="tabInbox">Inbox<span class="badge" id="inboxCount">0</span></button>
+    </div>
+    <div class="pane" id="pane"></div>
+  </aside>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+// ---------- Sample data ----------
+const projects = [
+  {id:'nexus', name:'screeps-nexus-rust', color:'#0f6e73', tracker:'github'},
+  {id:'keep', name:'castle-keep', color:'#8a4fb3', tracker:'github'},
+];
+// stage: triage | ready | prog | human | done | map | spec
+const T = [
+  {id:41,p:'nexus',title:'Room energy economy (PRD)',stage:'spec',labels:['spec'],age:'9d',
+   body:'Goal: steady energy income with any number of sources; the spawn never starves and the upgrader never drains storage below the floor.',ac:[]},
+  {id:44,p:'nexus',parent:41,title:'Spawn planner by role priority',stage:'prog',labels:['ready-for-agent'],age:'2d',branch:'sandcastle/issue-44',ahead:3,
+   body:'The spawn picks a role by deficit: harvester → hauler → upgrader → builder. Priorities live in the room config.',
+   ac:[['Test: with 0 harvesters a harvester spawns',1],['Test: no hauler spawns without containers',1],['Metric spawn_queue_len in Memory',0]],
+   verification:'cargo test; fleet-run 3 worlds × 2000 ticks, median energy_income ≥ baseline'},
+  {id:45,p:'nexus',parent:41,title:'Harvester: pin to a source',stage:'human',labels:['ready-for-human'],age:'1d',branch:'sandcastle/issue-45',ahead:2,
+   body:'Each source gets at most N harvesters, N = free tiles around it.',
+   ac:[['Test: two sources × 2 tiles → 4 harvesters',1],['Rebalance when a creep dies',0]],
+   question:{text:'Should tiles under walls count as walkable for slot counting? The mockup library returns terrain=1 for walls, but in production there are roads built over walls.',
+     done:'Implemented slot counting by terrain; two-source tests are green.',
+     opts:['No, walls are impassable; roads over walls do not happen','Yes, consider structures on top of terrain','Defer: use min(slots, 3)'],rec:0}},
+  {id:46,p:'nexus',parent:41,title:'Upgrader throttle when storage is low',stage:'ready',labels:['ready-for-agent'],age:'2d',blockedBy:[44,45],
+   body:'If storage < 20k, the upgrader works every other tick.',ac:[['Threshold test',0],['Hysteresis 15k/25k',0]],verification:'cargo test'},
+  {id:47,p:'nexus',parent:41,title:'Energy metrics in Memory',stage:'ready',labels:['ready-for-agent'],age:'3d',
+   body:'energy_income, energy_spent, storage_level every 50 ticks.',ac:[['Written to Memory.stats',0]],verification:'cargo test'},
+  {id:52,p:'nexus',title:'Room defense: map',stage:'map',labels:['wayfinder:map'],age:'6d',
+   body:'Destination: the room survives a raid of 3 ranged creeps without losing the controller.\nDecisions so far: #56 — towers repair only ramparts < 50%.\nFog: #53, #54, #55.',ac:[]},
+  {id:53,p:'nexus',parent:52,title:'How to tell a raid from a lone scout?',stage:'triage',labels:['wayfinder:grilling'],age:'6d',assignee:'me',
+   body:'Decision ticket. We need a rule: hostiles.count, body parts, time in room.',ac:[]},
+  {id:54,p:'nexus',parent:52,title:'What strong bots do during a raid (research)',stage:'triage',labels:['wayfinder:research'],age:'5d',assignee:'agent',
+   body:'Research ticket. Review Overmind and TooAngel: safe mode, towers, repair.',ac:[]},
+  {id:55,p:'nexus',parent:52,title:'Prototype: tower target priority',stage:'triage',labels:['wayfinder:prototype'],age:'5d',blockedBy:[53],
+   body:'Prototype ticket. Compare "closest" vs "weakest" on the mockup.',ac:[]},
+  {id:56,p:'nexus',parent:52,title:'Towers repair only ramparts < 50%',stage:'done',labels:['wayfinder:task'],age:'4d',body:'Decided.',ac:[]},
+  {id:43,p:'nexus',title:'Tower auto-repair of roads',stage:'prog',labels:['ready-for-agent'],age:'3d',branch:'sandcastle/issue-43',ahead:5,
+   body:'Towers repair roads when energy > 70%.',ac:[['Test: repair only above 70%',1],['Never repair enemy roads',0]],verification:'cargo test',
+   failure:{kind:'verify',text:'Gates failed 3 times in a row: cargo test → tower::repair_prefers_roads panics with index out of bounds. Fix runs exhausted.'}},
+  {id:58,p:'nexus',title:'Creep gets stuck on the room border when retargeting',stage:'triage',labels:['needs-triage','bug'],age:'3h',followUpOf:44,
+   body:'Follow-up of #44. Noticed during implementation: a hauler targeting the next room oscillates on the exit tile. Out of scope for #44.',ac:[]},
+  {id:59,p:'nexus',title:'Pathfinding cache across ticks',stage:'triage',labels:['needs-triage','enhancement'],age:'12d',body:'Idea: keep paths in Memory with a TTL.',ac:[]},
+  {id:112,p:'keep',title:'Settings form drops unknown plugin keys',stage:'triage',labels:['needs-triage','bug'],age:'5h',
+   body:'Saving from the TUI removes keys that are not in the zod schema.',ac:[]},
+  {id:108,p:'keep',title:'Backoff accounts for comment changeKey',stage:'prog',labels:['ready-for-agent'],age:'1d',branch:'sandcastle/issue-108',ahead:4,
+   body:'A new comment on a ready task must reset the idle key.',ac:[['Test readySetKey with a comment',1],['README note',1]],verification:'npm test'},
+  {id:115,p:'keep',title:'orca plugin: run status on the board',stage:'human',labels:['ready-for-human'],age:'2d',branch:'sandcastle/issue-115',ahead:6,
+   body:'Show the run status, not only the logs.',ac:[['Status in the card',1]],
+   blockedArch:'Reviewer: the plugin pulls state from the engine directly, bypassing lifecycle. Proposed: a mergeDone event + header(). No code touched.'},
+];
+const byId = Object.fromEntries(T.map(t=>[t.id,t]));
+T.forEach(t=>{t.children=T.filter(c=>c.parent===t.id).map(c=>c.id); t.blocks=T.filter(c=>(c.blockedBy||[]).includes(t.id)).map(c=>c.id)});
+
+// Daemon sessions and runs
+const S = [
+  {id:'s1',ticket:53,mode:'pty',kind:'wayfinder · grilling',status:'waiting',since:'4 min',last:'What hostile count do we call a raid: 2 or 3? And do heal parts count?'},
+  {id:'s2',ticket:112,mode:'pty',kind:'triage',status:'active',since:'11 min',last:'Reproducing: saving the form with an extra key…'},
+  {id:'s3',ticket:44,mode:'sdk',kind:'implementer · opus/low',status:'running',since:'12 min',last:'Writing the spawn_queue_len test'},
+  {id:'s4',ticket:54,mode:'sdk',kind:'research · haiku',status:'running',since:'3 min',last:'Reading Overmind/src/directives/defense'},
+  {id:'s5',ticket:108,mode:'sdk',kind:'reviewer · opus/medium',status:'running',since:'2 min',last:'Checking the tick on "README note"'},
+  {id:'s6',ticket:43,mode:'sdk',kind:'implementer · fix run 3/3',status:'failed',since:'25 min',last:'cargo test: 1 failed'},
+];
+const sessOf = id => S.filter(s=>s.ticket===id);
+const comments = {
+  44:[{who:'agent',when:'10 min',text:'Progress: 2 of 3 criteria. spawn_queue_len is left.'}],
+  45:[{who:'agent',when:'1d',text:'**Question.** Should tiles under walls count as walkable? Options: (1) no; (2) consider structures; (3) min(slots,3). I recommend (1).'},{who:'agent',when:'1d',text:'Done: slot counting by terrain, tests green. Branch committed.'}],
+  53:[{who:'me',when:'6d',text:'Opened as a decision ticket of map #52.'}],
+  58:[{who:'agent',when:'3h',text:'Follow-up of #44. Found during implementation, out of scope.'}],
+  115:[{who:'agent',when:'2d',text:'**Architecture: blocked.** The plugin reads engine state directly, bypassing lifecycle. Proposed: a mergeDone event + header().'}],
+  43:[{who:'agent',when:'30 min',text:'Fix run 3: panic in repair_prefers_roads on an empty road list. Could not find the cause in 3 attempts.'}],
+};
+const history = {
+  44:['today 13:02 — AFK implementer, opus/low, running (12 min)','yesterday 18:40 — triage (PTY), 14 min → ready-for-agent','yesterday 18:10 — created by /to-tickets from #41'],
+  45:['yesterday 21:15 — AFK implementer ended: NEEDS-HUMAN → ready-for-human','yesterday 20:02 — AFK implementer, 1 h 13 min','yesterday 18:40 — triage (PTY) → ready-for-agent'],
+  53:['today 12:58 — wayfinder grilling (PTY), waiting for input 4 min','6d ago — created by map #52'],
+  43:['today 12:38 — fix run 3/3 failed','today 12:10 — fix run 2/3 failed','today 11:45 — implementer COMPLETE, gates failed'],
+  115:['2d — reviewer: architecture blocked → ready-for-human','2d — implementer COMPLETE'],
+  108:['today 13:12 — AFK reviewer running','today 12:30 — implementer COMPLETE'],
+};
+const stageName = {triage:'needs-triage',ready:'ready-for-agent',prog:'in-progress',human:'ready-for-human',done:'done',map:'wayfinder:map',spec:'spec/PRD'};
+// Stage actions from the workflow (Denis's template)
+const actions = {
+  triage:t=>t.labels.some(l=>l.startsWith('wayfinder:'))?[['Open session',`/wayfinder ${t.id}`]]:[['Triage',`/triage #${t.id}`],['Grill',`/grill-with-docs #${t.id}`]],
+  ready:t=>[['Queue now','run'],['Refine brief',`/triage #${t.id}`]],
+  prog:t=>[['Open log','log'],['Shell in worktree','attach']],
+  human:t=>[['Answer','inbox'],['Shell in worktree','attach']],
+  map:t=>[['Open session',`/wayfinder ${t.id}`]],
+  spec:t=>[['Split into tickets',`/to-tickets #${t.id}`]],
+  done:t=>[],
+};
+
+// ---------- UI state ----------
+let sel = 53, tab='ctx', focus=false, hideBlocked=false, showDone=false, collapsed=new Set();
+const $=s=>document.querySelector(s);
+const toast=m=>{const t=$('#toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),1800)};
+const openBlockers = t => (t.blockedBy||[]).filter(b=>byId[b].stage!=='done');
+const sub = t => {const ss=sessOf(t.id); if(ss.some(s=>s.status==='waiting'))return ['wait','⏸ waiting for input']; if(ss.some(s=>s.status==='failed'))return ['fail','✖ run failed']; if(ss.some(s=>s.mode==='pty'))return ['run','▶ session']; if(ss.length)return ['run','⚙ run']; if(t.question)return ['wait','❓ question']; return null};
+const chain = id => {const out=[];let t=byId[id];while(t){out.unshift(t);t=t.parent?byId[t.parent]:null}return out};
+const focusSet = ()=>{const s=new Set();S.forEach(x=>chain(x.ticket).forEach(t=>s.add(t.id)));return s};
+
+// ---------- Tree ----------
+function renderTree(){
+  const root=$('#treeRoot');root.innerHTML='';
+  const fs=focus?focusSet():null;
+  for(const p of projects){
+    const tops=T.filter(t=>t.p===p.id&&!t.parent);
+    const sec=document.createElement('div');sec.className='proj';
+    const open=T.filter(t=>t.p===p.id&&t.stage!=='done').length;
+    sec.innerHTML=`<h3><span class="dot" style="background:${p.color}"></span>${p.name}<span class="cnt">${open} open · ${p.tracker}</span></h3>`;
+    tops.forEach(t=>sec.appendChild(nodeEl(t,fs,0)));
+    root.appendChild(sec);
+  }
+}
+function nodeEl(t,fs,depth){
+  const wrap=document.createElement('div');
+  const hidden=(t.stage==='done'&&!showDone)||(hideBlocked&&openBlockers(t).length);
+  if(hidden&&!t.children.length)return wrap;
+  const n=document.createElement('div');n.className='node'+(t.id===sel?' sel':'')+(fs&&!fs.has(t.id)?' dim':'');
+  const ob=openBlockers(t); const sb=sub(t);
+  const hasKids=t.children.length>0; const col=collapsed.has(t.id);
+  n.innerHTML=`${ob.length?'<span class="edge" title="blocked"></span>':''}
+    <span class="tog">${hasKids?(col?'▸':'▾'):''}</span>
+    <span class="num">#${t.id}</span>
+    <span class="title"><span class="t">${t.title}</span>
+      <span class="meta">
+        <span class="pill stage s-${t.stage}">${stageName[t.stage]}</span>
+        ${t.labels.filter(l=>!['ready-for-agent','ready-for-human','needs-triage','wayfinder:map'].includes(l)).map(l=>`<span class="pill">${l}</span>`).join('')}
+        ${sb?`<span class="pill sub ${sb[0]}">${sb[1]}</span>`:''}
+        ${ob.map(b=>`<span class="pill block">⛔ #${b}</span>`).join('')}
+        ${t.blocks.length?`<span class="pill blocks">blocks ${t.blocks.map(b=>'#'+b).join(', ')}</span>`:''}
+        ${t.assignee?`<span class="pill">${t.assignee==='me'?'👤 me':'🤖 agent'}</span>`:''}
+        ${t.followUpOf?`<span class="pill">follow-up of #${t.followUpOf}</span>`:''}
+        <span class="pill" style="border-color:transparent;color:var(--muted)">${t.age}</span>
+      </span></span>`;
+  n.addEventListener('click',e=>{
+    if(e.target.classList.contains('tog')&&hasKids){collapsed.has(t.id)?collapsed.delete(t.id):collapsed.add(t.id);renderTree();return}
+    select(t.id)});
+  wrap.appendChild(n);
+  if(t.id===sel){
+    const bar=document.createElement('div');bar.className='actbar';
+    const as=actions[t.stage](t);
+    bar.innerHTML=(as.length?as.map(a=>`<button data-a="${a[1]}">${a[0]}</button>`).join(''):'<span style="color:var(--muted);font-size:12px">No actions in this stage</span>')+`<span class="hint">${stageName[t.stage]}${sessOf(t.id).length?' · '+sessOf(t.id)[0].kind:''}</span>`;
+    bar.querySelectorAll('button').forEach(b=>b.onclick=e=>{e.stopPropagation();act(t,b.dataset.a)});
+    wrap.appendChild(bar);
+  }
+  if(hasKids&&!col){const k=document.createElement('div');k.className='kids';t.children.forEach(c=>k.appendChild(nodeEl(byId[c],fs,depth+1)));wrap.appendChild(k)}
+  return wrap;
+}
+function act(t,a){
+  if(a==='inbox'){tab='inbox';renderPane();renderTabs();return}
+  if(a==='run'){toast(`#${t.id} queued for the executor`);return}
+  if(a==='log'||a==='attach'){toast(`Opening the session window for #${t.id} (${a})`);return}
+  toast(`New tab: ${a} — PTY in ${t.labels.some(l=>l.startsWith('wayfinder'))||t.stage==='triage'?'repo':'worktree'}`);
+}
+
+// ---------- "Now" strip ----------
+function renderNow(){
+  const n=$('#now');n.querySelectorAll('.sess').forEach(e=>e.remove());
+  const order={waiting:0,failed:1,active:2,running:3};
+  [...S].sort((a,b)=>order[a.status]-order[b.status]).forEach(s=>{
+    const t=byId[s.ticket],p=projects.find(p=>p.id===t.p);
+    const d=document.createElement('div');d.className=`sess ${s.mode} ${s.status}`;
+    const st={waiting:'<span class="pulse"></span> waiting for your input',active:'active, you are typing',running:'running',failed:'run failed'}[s.status];
+    d.innerHTML=`<span class="who"><span>${p.name}</span><span>${s.since}</span></span><span class="t">#${t.id} · ${s.kind}</span><span class="st">${st}</span>`;
+    d.onclick=()=>select(t.id);n.appendChild(d);
+  });
+}
+
+// ---------- Context panel ----------
+function select(id){sel=id;tab='ctx';renderTree();renderPane();renderTabs();renderTab()}
+function renderTab(){
+  const t=byId[sel],p=projects.find(p=>p.id===t.p),ss=sessOf(t.id)[0];
+  const st=ss?{waiting:'waiting for input',active:'active',running:'run in progress',failed:'failed'}[ss.status]:stageName[t.stage];
+  $('#tabtitle').innerHTML=`<span style="color:${p.color}">●</span><b>${p.name.replace('screeps-','')} · #${t.id} · ${ss?ss.kind.split(' ·')[0]:'ticket'} · ${st}</b>`;
+  document.title=`${p.name} · #${t.id} · ${st}`;
+}
+function renderTabs(){$('#tabCtx').classList.toggle('on',tab==='ctx');$('#tabInbox').classList.toggle('on',tab==='inbox')}
+function renderPane(){ tab==='ctx'?renderCtx():renderInbox() }
+function renderCtx(){
+  const t=byId[sel],p=projects.find(p=>p.id===t.p),ss=sessOf(t.id);
+  const crumbs=chain(t.id);
+  const goal=ss[0]?ss[0].kind:(t.stage==='ready'?'waiting for the executor':t.stage==='human'?'waiting for your decision':t.stage==='triage'?'waiting for triage':'');
+  const lastq=ss[0]?.last||t.question?.text||t.failure?.text||t.blockedArch||'';
+  $('#pane').innerHTML=`
+  <div class="crumb"><span>${p.name}</span>${crumbs.map(c=>`<span>›</span>${c.id===t.id?`<span>#${c.id}</span>`:`<a data-go="${c.id}">#${c.id} ${c.title.slice(0,28)}${c.title.length>28?'…':''}</a>`}`).join('')}</div>
+  <div class="here"><div class="l">What we are doing here</div><div><b>${stageName[t.stage]}</b> · ${goal}</div>${lastq?`<div class="q">“${lastq}”</div>`:''}</div>
+  <h1 class="tt">#${t.id} ${t.title}</h1>
+  <div class="row"><span class="pill stage s-${t.stage}">${stageName[t.stage]}</span>${t.labels.map(l=>`<span class="pill">${l}</span>`).join('')}${t.assignee?`<span class="pill">${t.assignee==='me'?'👤 me':'🤖 agent'}</span>`:''}</div>
+  <div class="row">${actions[t.stage](t).map(a=>`<button data-a="${a[1]}">${a[0]}</button>`).join('')}<button data-a="comment">Comment</button></div>
+  <div class="sec body"><h4>Ticket</h4>${t.body.split('\n').map(l=>`<p>${l}</p>`).join('')}
+    ${t.ac.length?`<h4 style="margin-top:10px">Acceptance criteria</h4><ul class="ac">${t.ac.map(a=>`<li class="${a[1]?'done':'todo'}">${a[0]}</li>`).join('')}</ul>`:''}
+    ${t.verification?`<h4 style="margin-top:10px">Verification</h4><p class="mono">${t.verification}</p>`:(t.stage==='ready'||t.stage==='prog')&&!t.ac.length?`<p class="mono" style="color:var(--warn)">⚠ no verification plan</p>`:''}
+  </div>
+  <div class="sec"><h4>Links</h4><div class="kv">
+    <b>Parent</b><span>${t.parent?`<a data-go="${t.parent}" style="color:var(--accent);cursor:pointer">#${t.parent} ${byId[t.parent].title}</a>`:'—'}</span>
+    <b>Children</b><span>${t.children.length?t.children.map(c=>`<a data-go="${c}" style="color:var(--accent);cursor:pointer">#${c}</a>`).join(', '):'—'}</span>
+    <b>Blocked by</b><span>${(t.blockedBy||[]).length?t.blockedBy.map(b=>`<a data-go="${b}" style="color:${byId[b].stage==='done'?'var(--muted)':'var(--bad)'};cursor:pointer">#${b}${byId[b].stage==='done'?' (closed)':''}</a>`).join(', '):'—'}</span>
+    <b>Blocks</b><span>${t.blocks.length?t.blocks.map(b=>`<a data-go="${b}" style="color:var(--accent);cursor:pointer">#${b}</a>`).join(', '):'—'}</span>
+  </div></div>
+  ${t.branch?`<div class="sec"><h4>Branch and worktree</h4><div class="kv">
+    <b>Branch</b><span class="mono">${t.branch}</span><b>Ahead of main</b><span>${t.ahead} commits</span>
+    <b>Gates</b><span>${t.failure?'<span style="color:var(--bad)">failed ×3</span>':t.stage==='human'?'passed':'not run yet'}</span>
+    <b>Worktree</b><span class="mono">~/.workbay/worktrees/${p.id}/${t.id}</span>
+    ${t.failure||t.stage==='human'?'<b>Flags</b><span>'+(t.failure?'tests changed in a fix run ⚠':'—')+'</span>':''}
+  </div></div>`:''}
+  <div class="sec"><h4>Sessions and runs</h4><ul class="hist">${(history[t.id]||['— none yet']).map(h=>`<li>${h}</li>`).join('')}</ul></div>
+  <div class="sec"><h4>Comments <span style="font-weight:400;text-transform:none;letter-spacing:0">· refreshed by polling</span></h4>
+    ${(comments[t.id]||[]).map(c=>`<div class="cm ${c.who}"><div class="h"><span>${c.who==='agent'?'agent':'you'}</span><span>${c.when}</span></div><div>${c.text.replace(/\*\*(.+?)\*\*/g,'<b>$1</b>')}</div></div>`).join('')||'<div class="cm" style="color:var(--muted)">No comments</div>'}
+  </div>`;
+  $('#pane').querySelectorAll('[data-go]').forEach(a=>a.onclick=()=>select(+a.dataset.go));
+  $('#pane').querySelectorAll('button[data-a]').forEach(b=>b.onclick=()=>b.dataset.a==='comment'?toast('The comment goes to the tracker'):act(t,b.dataset.a));
+}
+
+// ---------- Inbox (D6 + D11) ----------
+function inboxItems(){
+  const items=[];
+  S.filter(s=>s.status==='waiting').forEach(s=>items.push({k:'wait',t:byId[s.ticket],pri:0,age:s.since,text:s.last,why:'PTY session waiting for input'}));
+  T.filter(t=>t.question).forEach(t=>items.push({k:'q',t,pri:1,age:t.age,text:t.question.text,blocks:t.blocks.length,why:`agent question · blocks ${t.blocks.length} ticket(s)`}));
+  T.filter(t=>t.blockedArch).forEach(t=>items.push({k:'q',t,pri:1,age:t.age,text:t.blockedArch,blocks:t.blocks.length,why:'reviewer blocked the architecture'}));
+  T.filter(t=>t.failure).forEach(t=>items.push({k:'fail',t,pri:1,age:t.age,text:t.failure.text,blocks:t.blocks.length,why:'executor failure'}));
+  T.filter(t=>t.followUpOf||(t.stage==='triage'&&!t.labels.some(l=>l.startsWith('wayfinder')))).forEach(t=>items.push({k:'fu',t,pri:2,age:t.age,text:t.body.split('\n')[0],why:t.followUpOf?`follow-up from an agent (#${t.followUpOf})`:'waiting for triage'}));
+  // default priority(item) per D11: waiting for input → questions/failures by blocked count → follow-ups; by age within a group
+  return items.sort((a,b)=>a.pri-b.pri||(b.blocks||0)-(a.blocks||0));
+}
+function renderInbox(){
+  const items=inboxItems();
+  const groups=projects.map(p=>({p,items:items.filter(i=>i.t.p===p.id)})).filter(g=>g.items.length);
+  $('#pane').innerHTML=`<div class="inbox"><div style="font-size:12px;color:var(--muted)">Order: <span class="mono">priority(item)</span> from the workflow · sections per project · an item closes when the ticket's state changes</div>
+  ${groups.map(g=>`<div class="grp"><h4><span class="dot" style="width:10px;height:10px;border-radius:3px;background:${g.p.color};display:inline-block"></span>${g.p.name} <span style="color:var(--muted);font-weight:400">${g.items.length}</span></h4>
+    ${g.items.map(i=>`<div class="item k-${i.k}">
+      <div class="h"><span>${i.why}</span><span>${i.age}</span></div>
+      <div class="t"><a data-go="${i.t.id}" style="color:inherit;cursor:pointer">#${i.t.id} ${i.t.title}</a></div>
+      ${chain(i.t.id).length>1?`<div class="why">${chain(i.t.id).slice(0,-1).map(c=>'#'+c.id+' '+c.title.slice(0,30)).join(' › ')}</div>`:''}
+      <div class="why" style="color:var(--ink);margin-top:6px">${i.text}</div>
+      ${i.t.question&&i.k==='q'?`<div class="opts">${i.t.question.opts.map((o,n)=>`<button class="${n===i.t.question.rec?'rec':''}" data-ans="${n}" data-t="${i.t.id}">${o}</button>`).join('')}</div>
+        <div class="foot"><button class="pri" data-ret="agent" data-t="${i.t.id}">Answer and return to agent</button><button data-ret="triage" data-t="${i.t.id}">Answer and send to triage</button><button data-go="${i.t.id}">Open session</button></div>`:''}
+      ${i.k==='wait'?`<div class="foot"><button class="pri" data-go="${i.t.id}">Open session</button></div>`:''}
+      ${i.k==='fail'?`<div class="foot"><button class="pri" data-x="restart">Restart from scratch</button><button data-x="wip">Continue from WIP</button><button data-x="term">Shell in worktree</button></div>`:''}
+      ${i.k==='fu'?`<div class="foot"><button class="pri" data-x="triage">Triage</button><button data-x="later">Later</button></div>`:''}
+      ${i.t.blockedArch?`<div class="foot"><button class="pri" data-x="agree">Accept proposal → ready-for-agent</button><button data-x="term">Shell in worktree</button></div>`:''}
+    </div>`).join('')}</div>`).join('')}</div>`;
+  const pane=$('#pane');
+  pane.querySelectorAll('[data-go]').forEach(a=>a.onclick=()=>select(+a.dataset.go));
+  pane.querySelectorAll('[data-ans]').forEach(b=>b.onclick=()=>{pane.querySelectorAll(`[data-ans][data-t="${b.dataset.t}"]`).forEach(x=>{x.style.background='';delete x.dataset.picked});b.style.background='var(--soft)';b.dataset.picked='1'});
+  pane.querySelectorAll('[data-ret]').forEach(b=>b.onclick=()=>{const t=byId[+b.dataset.t];const picked=pane.querySelector(`[data-ans][data-t="${t.id}"][data-picked]`);if(!picked){toast('Pick an answer option or write your own');return}
+    t.question=null;t.stage=b.dataset.ret==='agent'?'ready':'triage';t.labels=[b.dataset.ret==='agent'?'ready-for-agent':'needs-triage'];(comments[t.id]=comments[t.id]||[]).push({who:'me',when:'now',text:'Answer: '+picked.textContent.replace(" · agent's pick",'')});
+    toast(b.dataset.ret==='agent'?`#${t.id}: answer posted, ready-for-agent again`:`#${t.id}: answer posted, sent to triage`);refresh()});
+  pane.querySelectorAll('[data-x]').forEach(b=>b.onclick=()=>toast('Not wired in the prototype: '+b.textContent));
+}
+function refresh(){renderNow();renderTree();renderPane();renderTabs();renderTab();$('#inboxCount').textContent=inboxItems().length}
+
+// ---------- Bindings ----------
+$('#tabCtx').onclick=()=>{tab='ctx';renderPane();renderTabs()};
+$('#tabInbox').onclick=()=>{tab='inbox';renderPane();renderTabs()};
+$('#fFocus').onclick=e=>{focus=!focus;e.target.classList.toggle('on',focus);renderTree()};
+$('#fBlocked').onclick=e=>{hideBlocked=!hideBlocked;e.target.classList.toggle('on',hideBlocked);renderTree()};
+$('#fDone').onclick=e=>{showDone=!showDone;e.target.classList.toggle('on',showDone);renderTree()};
+refresh();
+</script>
+</body>
+</html>
