@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
-import { startDaemon } from "../src/daemon.ts";
+import { startDaemon, type TicketView } from "../src/daemon.ts";
 import { listProjects } from "../src/registry.ts";
 import { startStand, ticket, type Stand } from "./stand.ts";
 
@@ -23,17 +23,56 @@ test("an added project shows its tracker tickets with the stage from stateOf", a
   const response = await stand.addProject(path);
 
   assert.equal(response.status, 201);
-  assert.deepEqual(await stand.projects(), [
-    {
-      name: "alpha",
-      path,
-      tickets: [
-        { id: "1", title: "Fix the parser", stage: "ready-for-agent" },
-        { id: "2", title: "Write the docs", stage: "needs-triage" },
-      ],
-    },
-  ]);
+  const projects = (await stand.projects()) as View[];
+  assert.deepEqual(
+    projects.map((project) => ({ ...project, tickets: stagesOf(project.tickets) })),
+    [
+      {
+        name: "alpha",
+        path,
+        tickets: [
+          { id: "1", title: "Fix the parser", stage: "ready-for-agent" },
+          { id: "2", title: "Write the docs", stage: "needs-triage" },
+          { id: "3", title: "Old work", stage: "needs-triage" },
+        ],
+      },
+    ],
+  );
+  assert.deepEqual(
+    projects[0]?.tickets.map((ticket) => ticket.state),
+    ["open", "open", "closed"],
+  );
   assert.deepEqual(await listProjects(stand.home), [{ name: "alpha", path }]);
+});
+
+test("a ticket view carries the relations, labels, assignees and follow-up the tree shows", async () => {
+  await stand.addProject(
+    await stand.makeProject("mu", [
+      ticket("1", "Spec", ["prd"]),
+      { ...ticket("2", "Part", ["stage:ready-for-agent", "bug"]), parent: "1", blockedBy: ["3"], assignees: ["me"] },
+      { ...ticket("3", "Blocker"), parent: "1", body: "Follow-up of #9.\nFound on the way." },
+    ]),
+  );
+
+  const mu = ((await stand.projects()) as View[]).find((project) => project.name === "mu");
+
+  assert.deepEqual(
+    mu?.tickets.map(({ id, labels, assignees, parent, children, blockedBy, blocking, followUpOf }) => ({
+      id,
+      labels,
+      assignees,
+      parent,
+      children,
+      blockedBy,
+      blocking,
+      followUpOf,
+    })),
+    [
+      { id: "1", labels: ["prd"], assignees: [], parent: undefined, children: ["2", "3"], blockedBy: [], blocking: [], followUpOf: undefined },
+      { id: "2", labels: ["stage:ready-for-agent", "bug"], assignees: ["me"], parent: "1", children: [], blockedBy: ["3"], blocking: [], followUpOf: undefined },
+      { id: "3", labels: [], assignees: [], parent: "1", children: [], blockedBy: [], blocking: ["2"], followUpOf: "9" },
+    ],
+  );
 });
 
 test("the event socket tells when a project's tickets change", async () => {
@@ -47,8 +86,8 @@ test("the event socket tells when a project's tickets change", async () => {
 
   assert.deepEqual(await event, { type: "tickets-changed", project: "beta" });
   socket.close();
-  const beta = ((await stand.projects()) as { name: string; tickets: unknown[] }[]).find((p) => p.name === "beta");
-  assert.deepEqual(beta?.tickets, [
+  const beta = ((await stand.projects()) as View[]).find((p) => p.name === "beta");
+  assert.deepEqual(stagesOf(beta?.tickets), [
     { id: "1", title: "First", stage: "needs-triage" },
     { id: "2", title: "Second", stage: "in-progress" },
   ]);
@@ -83,7 +122,11 @@ setTimeout(() => process.exit(3), 100);
   assert.match(epsilon?.error ?? "", /workflow worker exited with code 3/);
 });
 
-type View = { name: string; error?: string; configError?: string; tickets: { stage: string }[] };
+type View = { name: string; error?: string; configError?: string; tickets: TicketView[] };
+
+function stagesOf(tickets: TicketView[] | undefined) {
+  return tickets?.map(({ id, title, stage }) => ({ id, title, stage }));
+}
 
 async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, ms = 5000): Promise<T> {
   const deadline = Date.now() + ms;
@@ -114,7 +157,7 @@ test("a saved workflow.ts is picked up without restarting the daemon", async () 
   await writeFile(file, workflowWithPrefix("new-"));
 
   const zeta = await until(viewOf("zeta"), (view) => view?.tickets[0]?.stage === "new-x");
-  assert.deepEqual(zeta?.tickets, [{ id: "1", title: "One", stage: "new-x" }]);
+  assert.deepEqual(stagesOf(zeta?.tickets), [{ id: "1", title: "One", stage: "new-x" }]);
 });
 
 test("a broken workflow.ts keeps the last good version and shows why, until it is fixed", async () => {
@@ -128,12 +171,12 @@ export default defineWorkflow({ source: memory([]), stateOf: 42 });
 `);
   let eta = await until(viewOf("eta"), (view) => view?.configError !== undefined);
   assert.match(eta?.configError ?? "", /workflow\.stateOf: expected a function/);
-  assert.deepEqual(eta?.tickets, [{ id: "1", title: "One", stage: "good-x" }]);
+  assert.deepEqual(stagesOf(eta?.tickets), [{ id: "1", title: "One", stage: "good-x" }]);
 
   await writeFile(file, "export default {{{ syntax");
   eta = await until(viewOf("eta"), (view) => view?.configError !== undefined && !view.configError.includes("stateOf"));
   assert.ok(eta?.configError);
-  assert.deepEqual(eta?.tickets, [{ id: "1", title: "One", stage: "good-x" }]);
+  assert.deepEqual(stagesOf(eta?.tickets), [{ id: "1", title: "One", stage: "good-x" }]);
 
   await writeFile(file, workflowWithPrefix("fixed-"));
   eta = await until(viewOf("eta"), (view) => view?.tickets[0]?.stage === "fixed-x");
@@ -158,7 +201,7 @@ setTimeout(() => process.exit(4), 100);
   await stand.setTickets(healthy, [ticket("1", "After", ["stage:in-progress"])]);
 
   const iota = await until(viewOf("iota"), (view) => view?.tickets[0]?.stage === "in-progress");
-  assert.deepEqual(iota?.tickets, [{ id: "1", title: "After", stage: "in-progress" }]);
+  assert.deepEqual(stagesOf(iota?.tickets), [{ id: "1", title: "After", stage: "in-progress" }]);
   assert.equal(iota?.error, undefined);
   assert.match((await viewOf("theta")())?.error ?? "", /exited with code 4/);
 });
@@ -182,8 +225,8 @@ export default defineWorkflow({ source: viewedSource(import.meta.dirname), state
   await sleep(200);
 
   assert.deepEqual((await views()).toSorted(), ["1", "2", "2"]);
-  const lambda = ((await stand.projects()) as { name: string; tickets: unknown[] }[]).find((p) => p.name === "lambda");
-  assert.deepEqual(lambda?.tickets, [
+  const lambda = ((await stand.projects()) as View[]).find((p) => p.name === "lambda");
+  assert.deepEqual(stagesOf(lambda?.tickets), [
     { id: "1", title: "Stays", stage: "none" },
     { id: "2", title: "Changes", stage: "done-soon" },
   ]);
