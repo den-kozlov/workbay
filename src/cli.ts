@@ -54,10 +54,11 @@ async function task(home: string, args: string[]): Promise<number> {
     console.error("Workbay daemon is not running: start it with workbay daemon");
     return 1;
   }
+  const run = process.env.WORKBAY_RUN;
   const call = async (method: string, path: string, body?: object): Promise<unknown> => {
     const response = await fetch(`${daemon.url}/api/projects/${encodeURIComponent(project)}/tasks${path}`, {
       method,
-      headers: { "content-type": "application/json", ...(process.env.WORKBAY_RUN === undefined ? {} : { "x-workbay-run": process.env.WORKBAY_RUN }) },
+      headers: { "content-type": "application/json", ...(run === undefined ? {} : { "x-workbay-run": run }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (response.status === 204) return undefined;

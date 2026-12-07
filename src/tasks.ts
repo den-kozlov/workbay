@@ -23,14 +23,14 @@ export class OutOfScope extends Error {
   }
 }
 
-export function needsHumanComment(question: string): string {
-  return `**Needs human:** ${question}`;
+/** The ticket an operation changes: `view` only reads, and `create` makes a new one. */
+function writeTarget(operation: TaskOperation): string | undefined {
+  return operation.op === "view" || operation.op === "create" ? undefined : operation.id;
 }
 
 export async function performTask(worker: ProjectWorker, operation: TaskOperation, scope?: RunScope): Promise<Ticket | { id: string } | undefined> {
-  if (scope !== undefined && operation.op !== "view" && operation.op !== "create" && operation.id !== scope.ticket && !scope.created.has(operation.id)) {
-    throw new OutOfScope(operation.id, scope);
-  }
+  const target = writeTarget(operation);
+  if (scope !== undefined && target !== undefined && target !== scope.ticket && !scope.created.has(target)) throw new OutOfScope(target, scope);
   switch (operation.op) {
     case "view":
       return worker.viewTicket(operation.id);
@@ -50,6 +50,6 @@ export async function performTask(worker: ProjectWorker, operation: TaskOperatio
     case "block":
       return worker.linkBlocker(operation.id, operation.blocker);
     case "needs-human":
-      return worker.comment(operation.id, needsHumanComment(operation.question));
+      return worker.comment(operation.id, `**Needs human:** ${operation.question}`);
   }
 }

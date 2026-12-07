@@ -29,6 +29,7 @@ export default defineWorkflow({
 
 /** The agent's side of the task operations: one road is the CLI, the other the run's MCP server. */
 interface Road {
+  close(): Promise<void>;
   view(id: string): Promise<Ticket>;
   comment(id: string, body: string): Promise<void>;
   edit(id: string, body: string): Promise<void>;
@@ -51,10 +52,11 @@ function cliRoad(run: AgentRun): Road {
     create: (title, body, followUpOf) => workbay("create", "--title", title, "--body", body, "--follow-up-of", followUpOf),
     block: async (id, blocker) => void (await workbay("block", id, blocker)),
     needsHuman: async (id, question) => void (await workbay("needs-human", id, "--body", question)),
+    close: async () => {},
   };
 }
 
-async function mcpRoad(run: AgentRun): Promise<Road & { close(): Promise<void> }> {
+async function mcpRoad(run: AgentRun): Promise<Road> {
   const client = new Client({ name: "test-agent", version: "0" });
   await client.connect(new StreamableHTTPClientTransport(new URL(run.mcpUrl)));
   const call = async (name: string, args: Record<string, string>) => {
@@ -96,14 +98,11 @@ class RoadRunner implements AgentRunner {
   async run(run: AgentRun) {
     this.runs.push(run);
     const ticket = run.env.WORKBAY_TICKET!;
-    if (this.roadOf.get(ticket) === "cli") this.followUps.set(ticket, await scenario(cliRoad(run), ticket, this.outsider));
-    else {
-      const road = await mcpRoad(run);
-      try {
-        this.followUps.set(ticket, await scenario(road, ticket, this.outsider));
-      } finally {
-        await road.close();
-      }
+    const road = this.roadOf.get(ticket) === "cli" ? cliRoad(run) : await mcpRoad(run);
+    try {
+      this.followUps.set(ticket, await scenario(road, ticket, this.outsider));
+    } finally {
+      await road.close();
     }
     return { output: "<promise>COMPLETE</promise>", signal: "COMPLETE" as const };
   }
