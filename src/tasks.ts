@@ -1,0 +1,55 @@
+// The agent's tracker operations (D: "Agent task CLI + MCP"). `workbay task …`
+// and the daemon MCP server both land here, so both roads write the same thing.
+import type { ProjectWorker } from "./project-worker.ts";
+import type { Ticket } from "./source.ts";
+
+export type TaskOperation =
+  | { op: "view"; id: string }
+  | { op: "comment"; id: string; body: string }
+  | { op: "edit"; id: string; title?: string; body?: string }
+  | { op: "create"; title: string; body: string; parent?: string; followUpOf?: string }
+  | { op: "block"; id: string; blocker: string }
+  | { op: "needs-human"; id: string; question: string };
+
+/** What a run may write to: its own ticket and the follow-ups it created. Reads are open, as the agent reads the parent and blockers. */
+export interface RunScope {
+  ticket: string;
+  created: Set<string>;
+}
+
+export class OutOfScope extends Error {
+  constructor(id: string, scope: RunScope) {
+    super(`ticket ${id} is outside the run on ticket ${scope.ticket}`);
+  }
+}
+
+/** The ticket an operation changes: `view` only reads, and `create` makes a new one. */
+function writeTarget(operation: TaskOperation): string | undefined {
+  return operation.op === "view" || operation.op === "create" ? undefined : operation.id;
+}
+
+export async function performTask(worker: ProjectWorker, operation: TaskOperation, scope?: RunScope): Promise<Ticket | { id: string } | undefined> {
+  const target = writeTarget(operation);
+  if (scope !== undefined && target !== undefined && target !== scope.ticket && !scope.created.has(target)) throw new OutOfScope(target, scope);
+  switch (operation.op) {
+    case "view":
+      return worker.viewTicket(operation.id);
+    case "comment":
+      return worker.comment(operation.id, operation.body);
+    case "edit": {
+      const { title, body } = operation;
+      return worker.edit(operation.id, { ...(title === undefined ? {} : { title }), ...(body === undefined ? {} : { body }) });
+    }
+    case "create": {
+      const { title, parent, followUpOf } = operation;
+      const body = followUpOf === undefined ? operation.body : `${operation.body}\n\nFollow-up of #${followUpOf}.`;
+      const created = await worker.create({ title, body, ...(parent === undefined ? {} : { parent }) });
+      scope?.created.add(created.id);
+      return created;
+    }
+    case "block":
+      return worker.linkBlocker(operation.id, operation.blocker);
+    case "needs-human":
+      return worker.comment(operation.id, `**Needs human:** ${operation.question}`);
+  }
+}
