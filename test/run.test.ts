@@ -11,7 +11,7 @@ import { chromium } from "playwright";
 import { WebSocket } from "ws";
 import { signalOf, type AgentRun, type AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon, type TicketView } from "../src/daemon.ts";
-import { makeHome } from "./stand.ts";
+import { makeHome, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -169,11 +169,11 @@ test("a running run shows in the Now strip and as the run substate on its node",
     const again = await fetch(`${daemon.url}/api/projects/kappa/runs`, { method: "POST", body: JSON.stringify({ ticket: id }) });
     assert.equal(again.status, 409);
     let view: TicketView | undefined;
-    for (let tries = 0; tries < 100 && view?.substate === undefined; tries++) {
+    await until(async () => {
       const projects = (await (await fetch(`${daemon.url}/api/projects`)).json()) as { tickets: TicketView[] }[];
       view = projects[0]?.tickets.find((ticket) => ticket.id === id);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+      return view?.substate !== undefined;
+    });
     assert.equal(view?.substate, "⚙ run");
 
     const browser = await chromium.launch();

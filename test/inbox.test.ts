@@ -10,7 +10,7 @@ import { startDaemon, type Daemon } from "../src/daemon.ts";
 import type { InboxSection } from "../src/inbox.ts";
 import type { TicketInput } from "../src/sources/memory.ts";
 import { FakeAdapter } from "./fake-pty.ts";
-import { makeHome, makeProject, setTickets, ticket } from "./stand.ts";
+import { makeHome, makeProject, setTickets, ticket, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const git = (cwd: string, ...args: string[]) => exec("git", args, { cwd });
@@ -79,14 +79,6 @@ async function itemsOf(project: string): Promise<string[]> {
   return (section?.items ?? []).map((item) => `${item.kind} #${item.ticket}`);
 }
 
-async function until(check: () => Promise<boolean>, what: string): Promise<void> {
-  for (let tries = 0; tries < 250; tries++) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail(`timed out waiting for ${what}`);
-}
-
 async function startChat(project: string, id: string): Promise<string> {
   const response = await fetch(`${daemon.url}/api/projects/${project}/tickets/${id}/actions/chat`, { method: "POST" });
   return ((await response.json()) as { id: string }).id;
@@ -101,13 +93,13 @@ function startRun(id: string): Promise<Response> {
 }
 
 test("the inbox gathers waiting sessions, failures and follow-ups, in the default order, and drops each when its cause is gone", async () => {
-  await until(async () => (await itemsOf("iota")).length === 1, "the follow-up");
+  await until(async () => (await itemsOf("iota")).length === 1);
   assert.deepEqual(await itemsOf("iota"), ["follow-up #3"]);
 
   await startRun("4");
-  await until(async () => (await itemsOf("iota")).length === 2, "the failure of #4");
+  await until(async () => (await itemsOf("iota")).length === 2);
   await startRun("1");
-  await until(async () => (await itemsOf("iota")).length === 3, "the failure of #1");
+  await until(async () => (await itemsOf("iota")).length === 3);
   const session = await startChat("iota", "5");
   await hook(session, "Stop");
 
@@ -121,7 +113,7 @@ test("the inbox gathers waiting sessions, failures and follow-ups, in the defaul
   const failure4 = section!.items.find((item) => item.ticket === "4")!;
   assert.equal((await fetch(`${daemon.url}/api/inbox/${encodeURIComponent(failure4.id)}/dismiss`, { method: "POST" })).status, 200);
   await setTickets(repo, tickets.map((input) => (input.id === "3" ? { ...input, state: "closed" } : input)));
-  await until(async () => (await itemsOf("iota")).length === 1, "the cleared items");
+  await until(async () => (await itemsOf("iota")).length === 1);
   assert.deepEqual(await itemsOf("iota"), ["failure #1"]);
 });
 
@@ -166,7 +158,7 @@ test("failures and dismissed follow-ups survive a restart; a new run or a dismis
   // The chats end before the restart; a session the daemon dies with would be a failure too.
   for (const pty of adapter.ptys) pty.exit(0);
   await restart();
-  await until(async () => (await itemsOf("iota")).length === 2, "the failures after the restart");
+  await until(async () => (await itemsOf("iota")).length === 2);
   const items = (await inbox()).find((section) => section.project === "iota")!.items;
   assert.deepEqual(items.map((item) => `${item.kind} #${item.ticket}`), ["failure #1", "failure #2"]);
   assert.deepEqual([items[0]!.id, items[0]!.reason], [before.id, before.reason]);
@@ -177,9 +169,9 @@ test("failures and dismissed follow-ups survive a restart; a new run or a dismis
   assert.equal((await fetch(`${daemon.url}/api/inbox/failure:nope/dismiss`, { method: "POST" })).status, 404);
   await startRun("1");
   // Ticket 1's new run fails too: the old failure goes, the new one stands.
-  await until(async () => (await inbox()).find((section) => section.project === "iota")?.items[0]?.id !== before.id, "the new run");
+  await until(async () => (await inbox()).find((section) => section.project === "iota")?.items[0]?.id !== before.id);
   await restart();
-  await until(async () => (await itemsOf("iota")).length === 1, "the inbox after the restart");
+  await until(async () => (await itemsOf("iota")).length === 1);
   const [left] = (await inbox()).find((section) => section.project === "iota")!.items;
   assert.equal(left!.ticket, "1");
   assert.notEqual(left!.id, before.id);

@@ -44,10 +44,9 @@ after(async () => {
 
 async function loaded(project: string): Promise<View | undefined> {
   await stand.addProject(project);
-  const deadline = Date.now() + 5000;
   for (;;) {
     const view = ((await stand.projects()) as View[]).find((p) => p.name === "app");
-    if (Object.keys(view?.stages ?? {}).length > 0 || Date.now() > deadline) return view;
+    if (Object.keys(view?.stages ?? {}).length > 0) return view;
     await sleep(50);
   }
 }

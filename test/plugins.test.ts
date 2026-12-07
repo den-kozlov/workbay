@@ -9,7 +9,7 @@ import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
 import { limitWait, parseUsage, type LimitSource } from "../src/limits.ts";
 import type { TicketInput } from "../src/sources/memory.ts";
-import { makeHome, makeProject, ticket } from "./stand.ts";
+import { makeHome, makeProject, ticket, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 
@@ -97,14 +97,6 @@ async function stand(tickets: TicketInput[], options: { limits?: LimitSource; li
   return { repo, daemon, runner, events };
 }
 
-async function until(check: () => boolean, what: string): Promise<void> {
-  for (let tries = 0; tries < 250; tries++) {
-    if (check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail(`timed out waiting for ${what}`);
-}
-
 test("the model comes from the role, the ticket's label, a fixture plugin and jev", async () => {
   const { runner, events } = await stand([
     ticket("1", "A hard one", ["ready"]),
@@ -112,7 +104,7 @@ test("the model comes from the role, the ticket's label, a fixture plugin and je
     ticket("3", "A small fix", ["ready"]),
     ticket("4", "An easy fix", ["ready"]),
   ]);
-  await until(() => runner.runs.length === 4, "four implementers");
+  await until(() => runner.runs.length === 4);
   const byTicket = Object.fromEntries(runner.runs.map((run) => [run.env.WORKBAY_TICKET, run]));
   assert.equal(byTicket["1"]?.model, "implementer-model");
   assert.equal(byTicket["2"]?.model, "docs-model");
@@ -123,18 +115,18 @@ test("the model comes from the role, the ticket's label, a fixture plugin and je
   assert.equal(byTicket["4"]?.model, "cheap-model");
 
   const starts = () => events.flatMap((message) => (message.type === "run-event" ? [message.event as { type: string; model?: string; note?: string }] : [])).filter((event) => event.type === "agent-start");
-  await until(() => starts().length === 4, "four agent-start events");
+  await until(() => starts().length === 4);
   assert.ok(starts().some((event) => event.model === "small-model" && event.note === "P(easy) 0.20"), "the last plugin's note wins");
   assert.ok(starts().some((event) => event.model === "cheap-model" && event.note === "P(easy) 0.95"));
 });
 
 test("plugins get the lifecycle events and show in the header", async () => {
   const { repo, daemon, runner } = await stand([ticket("1", "One", ["ready"])]);
-  await until(() => runner.runs.length === 1, "the implementer");
+  await until(() => runner.runs.length === 1);
   const header = (await (await fetch(`${daemon.url}/api/header`)).json()) as { limits: unknown; plugins: unknown[] };
   assert.deepEqual(header, { limits: null, plugins: [{ project: "omega", plugin: "fixture", elements: [{ kind: "badge", text: "fixture on", level: "ok" }] }] });
   const log = join(repo, ".workbay", "lifecycle.log");
-  for (let tries = 0; tries < 100 && !(await readFile(log, "utf8")).includes("iterationEnd 1"); tries++) await new Promise((resolve) => setTimeout(resolve, 20));
+  await until(async () => (await readFile(log, "utf8")).includes("iterationEnd 1"));
   await daemon.close();
   daemons.splice(daemons.indexOf(daemon), 1);
   const lines = (await readFile(log, "utf8")).trim().split("\n");
@@ -152,7 +144,7 @@ test("near a Claude limit a new agent waits for the window's reset", async () =>
     };
   };
   const { daemon, runner, events } = await stand([ticket("1", "One", ["ready"])], { limits, limitMarginMs: 50 });
-  await until(() => runner.runs.length === 1, "the implementer");
+  await until(() => runner.runs.length === 1);
   assert.ok(runner.runs[0]!.at >= resetsAt! + 50, "the agent started after the reset and the margin");
   assert.ok(events.some((message) => message.type === "limits" && message.event === "wait"));
   const header = (await (await fetch(`${daemon.url}/api/header`)).json()) as { limits: { fiveHour: { percent: number }; stops: unknown } };

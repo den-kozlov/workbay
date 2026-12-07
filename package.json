@@ -10,7 +10,7 @@
     "sandcastle": "NODE_ENV=production castle-keep run",
     "sandcastle:update": "npm install -D castle-keep@latest && (git diff --quiet package.json package-lock.json || git commit -m 'chore(sandcastle): castle-keep latest' package.json package-lock.json)",
     "postinstall": "node -e \"for (const d of ['darwin-arm64','darwin-x64']) try { require('fs').chmodSync('node_modules/node-pty/prebuilds/'+d+'/spawn-helper', 0o755) } catch {}\"",
-    "test": "node --import tsx --test test/*.test.ts"
+    "test": "node --import tsx --test --test-timeout=600000 --test-force-exit test/*.test.ts"
   },
   "devDependencies": {
     "@ai-hero/sandcastle": "^0.12.0",

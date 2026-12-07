@@ -10,7 +10,7 @@ import { startDaemon, type Daemon } from "../src/daemon.ts";
 import { idleWait, planOf } from "../src/executor.ts";
 import type { TicketInput } from "../src/sources/memory.ts";
 import type { AgentAdapter, Pty, PtySpawn } from "../src/sessions.ts";
-import { makeHome, makeProject, setTickets, ticket } from "./stand.ts";
+import { makeHome, makeProject, setTickets, ticket, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 
@@ -62,7 +62,11 @@ class ScriptedRunner implements AgentRunner {
 const planAll = (ready: string[]) => `<plan>${JSON.stringify({ issues: ready.map((id) => ({ id })) })}</plan>`;
 
 const daemons: Daemon[] = [];
-after(() => Promise.all(daemons.map((daemon) => daemon.close())));
+const sockets: WebSocket[] = [];
+after(async () => {
+  for (const socket of sockets) socket.close();
+  await Promise.all(daemons.map((daemon) => daemon.close()));
+});
 
 async function stand(tickets: TicketInput[], runner: AgentRunner, executor = `{ ready: "ready", parallelism: 2 }`, adapter?: AgentAdapter) {
   const home = await makeHome();
@@ -76,6 +80,7 @@ async function stand(tickets: TicketInput[], runner: AgentRunner, executor = `{ 
   daemons.push(daemon);
   const idles: number[] = [];
   const socket = new WebSocket(`${daemon.url.replace("http", "ws")}/api/events`);
+  sockets.push(socket);
   socket.on("message", (data) => {
     const message = JSON.parse(String(data)) as { type: string; event?: string; waitMs?: number };
     if (message.type === "executor" && message.event === "idle") idles.push(message.waitMs!);
@@ -84,14 +89,6 @@ async function stand(tickets: TicketInput[], runner: AgentRunner, executor = `{ 
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
   await fetch(`${daemon.url}/api/projects/omega/executor/start`, { method: "POST" });
   return { repo, daemon, idles };
-}
-
-async function until(check: () => boolean, what: string): Promise<void> {
-  for (let tries = 0; tries < 250; tries++) {
-    if (check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail(`timed out waiting for ${what}`);
 }
 
 const blocked = (id: string, title: string, by: string): TicketInput => ({ ...ticket(id, title, ["ready"]), blockedBy: [by] });
@@ -110,7 +107,7 @@ test("the planner gets only unblocked ready tickets and implementers run its pla
     ],
     runner,
   );
-  await until(() => runner.implemented.length === 2, "the plan's implementers");
+  await until(() => runner.implemented.length === 2);
   assert.deepEqual(runner.plans[0]?.sort(), ["1", "2", "3", "6"]);
   assert.deepEqual(runner.implemented.sort(), ["1", "2"]);
 });
@@ -122,12 +119,16 @@ test("no more implementers run at once than parallelism", async () => {
     await gate;
     return "<promise>COMPLETE</promise>";
   });
-  await stand([1, 2, 3, 4, 5].map((n) => ticket(String(n), `T${n}`, ["ready"])), runner);
-  await until(() => runner.running === 2, "two implementers");
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.equal(runner.running, 2);
-  release();
-  await until(() => runner.implemented.length === 5, "all five implementers");
+  // The daemon closes only when its implementers end: a failed wait must not leave them gated.
+  try {
+    await stand([1, 2, 3, 4, 5].map((n) => ticket(String(n), `T${n}`, ["ready"])), runner);
+    await until(() => runner.running === 2);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(runner.running, 2);
+  } finally {
+    release();
+  }
+  await until(() => runner.implemented.length === 5);
   assert.equal(runner.mostAtOnce, 2);
 });
 
@@ -135,7 +136,7 @@ test("a pass without a signal is planned again and goes on on the same branch", 
   let passes = 0;
   const runner = new ScriptedRunner(planAll, async () => (++passes === 1 ? "not done yet" : "<promise>COMPLETE</promise>"));
   const { repo } = await stand([ticket("1", "Two passes", ["ready"])], runner);
-  await until(() => runner.implemented.length === 2, "the second pass");
+  await until(() => runner.implemented.length === 2);
   assert.equal(runner.plans.length, 2);
   const { stdout } = await exec("git", ["branch", "--list", "workbay/ticket-1"], { cwd: repo });
   assert.match(stdout, /workbay\/ticket-1/);
@@ -144,17 +145,17 @@ test("a pass without a signal is planned again and goes on on the same branch", 
 test("an unchanged ready set is not planned again, and a changed one is", async () => {
   const runner = new ScriptedRunner(() => "<plan>{\"issues\":[]}</plan>");
   const { repo, idles } = await stand([ticket("1", "Waits", ["ready"])], runner);
-  await until(() => idles.length >= 4, "idle iterations");
+  await until(() => idles.length >= 4);
   assert.equal(runner.plans.length, 1);
   await setTickets(repo, [ticket("1", "Waits", ["ready"]), ticket("2", "New", ["ready"])]);
-  await until(() => runner.plans.length === 2, "a new plan");
+  await until(() => runner.plans.length === 2);
   assert.deepEqual(runner.plans[1]?.sort(), ["1", "2"]);
 });
 
 test("maxPlannerFailures bounds the planner's attempts on one ready set", async () => {
   const runner = new ScriptedRunner(() => "no plan here");
   const { idles } = await stand([ticket("1", "Hard", ["ready"])], runner, `{ ready: "ready", maxPlannerFailures: 2 }`);
-  await until(() => idles.length >= 3, "idle iterations");
+  await until(() => idles.length >= 3);
   assert.equal(runner.plans.length, 2);
   assert.deepEqual(runner.implemented, []);
 });
@@ -162,7 +163,7 @@ test("maxPlannerFailures bounds the planner's attempts on one ready set", async 
 test("with no work the executor waits 1×, 2×, 4×… the base", async () => {
   const runner = new ScriptedRunner(planAll);
   const { idles } = await stand([ticket("1", "Not ready", ["needs-triage"])], runner);
-  await until(() => idles.length >= 4, "idle iterations");
+  await until(() => idles.length >= 4);
   assert.deepEqual(idles.slice(0, 4), [20, 40, 80, 160]);
   assert.deepEqual([0, 1, 5, 6, 7, 20].map((idle) => idleWait(idle)), [60_000, 120_000, 1_920_000, 3_600_000, 3_600_000, 3_600_000]);
 });

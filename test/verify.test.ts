@@ -12,7 +12,7 @@ import { startDaemon, type Daemon, type SessionContext } from "../src/daemon.ts"
 import type { RunView } from "../src/runs.ts";
 import type { AgentAdapter, Pty, SessionView } from "../src/sessions.ts";
 import type { Ticket } from "../src/source.ts";
-import { makeHome, makeProject } from "./stand.ts";
+import { makeHome, makeProject, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const git = (cwd: string, ...args: string[]) => exec("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd });
@@ -22,7 +22,7 @@ const adapter: AgentAdapter = { spawn: () => quietPty };
 
 const planned = "## Acceptance criteria\n\n- [ ] It answers.\n- [x] It logs.\n\n## Verification\n\nAPI tests.\n";
 
-/** The gate marks its start and end in `marks`: a slow check, failing on a branch with fail.txt. */
+/** The gate marks its start and end in `marks`; it ends once the implementer of 2 has started, and fails on a branch with fail.txt. */
 function workflowSource(marks: string): string {
   return `import { defineWorkflow, memory } from "workbay";
 
@@ -35,7 +35,7 @@ export default defineWorkflow({
   stages: { ready: { actions: { pair: { kind: "pty", prompt: "{{TICKET}}" } } } },
   roles: { planner: { model: "planner" }, implementer: { model: "implementer" }, merger: { model: "merger" } },
   prompts: { plan: "Plan these: {{TICKETS}}", implement: "{{TICKET}}|{{VERIFICATION}}", merge: "{{BRANCHES}}" },
-  gates: ["touch ${marks}/start-$(git rev-parse --abbrev-ref HEAD | tr / -); sleep 0.4; touch ${marks}/end; test ! -f fail.txt"],
+  gates: ["touch ${marks}/start-$(git rev-parse --abbrev-ref HEAD | tr / -); until [ -f ${marks}/implementing-2 ]; do sleep 0.05; done; touch ${marks}/end; test ! -f fail.txt"],
   executor: { ready: "ready", parallelism: 1 },
 });
 `;
@@ -43,7 +43,7 @@ export default defineWorkflow({
 
 class ScriptedRunner implements AgentRunner {
   prompts = new Map<string, string>();
-  /** Whether a gate was running while an implementer run of ticket 2 started (later ones are fix runs). */
+  /** Whether a gate was running while the implementer of ticket 2 started. */
   gateRunningAtStartOf2 = false;
   merged: string[] = [];
   /** The runs the daemon shows while each implementer runs. */
@@ -57,7 +57,10 @@ class ScriptedRunner implements AgentRunner {
       const [ticket = "", plan = ""] = run.prompt.split("|");
       this.prompts.set(ticket, plan);
       this.runsSeen.set(ticket, (await (await fetch(`${this.daemonUrl}/api/runs`)).json()) as RunView[]);
-      if (ticket === "2") this.gateRunningAtStartOf2 ||= existsSync(join(this.marks, "start-workbay-ticket-1")) && !existsSync(join(this.marks, "end"));
+      if (ticket === "2") {
+        this.gateRunningAtStartOf2 = existsSync(join(this.marks, "start-workbay-ticket-1")) && !existsSync(join(this.marks, "end"));
+        await writeFile(join(this.marks, "implementing-2"), "");
+      }
       await writeFile(join(run.cwd, ticket === "2" ? "fail.txt" : "t1.txt"), ticket);
       await git(run.cwd, "add", ".");
       await git(run.cwd, "commit", "-q", "-m", `feat: ticket ${ticket}`);
@@ -73,14 +76,6 @@ class ScriptedRunner implements AgentRunner {
 
 const daemons: Daemon[] = [];
 after(() => Promise.all(daemons.map((daemon) => daemon.close())));
-
-async function until(check: () => Promise<boolean>, what: string): Promise<void> {
-  for (let tries = 0; tries < 1000; tries++) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail(`timed out waiting for ${what}`);
-}
 
 test("gates block a failing branch before merge, in their own slot; the plan, the flag and the report reach the panel", async () => {
   const marks = await mkdtemp(join(tmpdir(), "workbay-marks-"));
@@ -99,8 +94,8 @@ test("gates block a failing branch before merge, in their own slot; the plan, th
   await fetch(`${daemon.url}/api/projects/sigma/executor/start`, { method: "POST" });
   const view = async (id: string) => (await (await fetch(`${daemon.url}/api/projects/sigma/tasks/${id}`)).json()) as Ticket;
 
-  await until(async () => (await view("1")).state === "closed", "ticket 1 merged and closed");
-  await until(async () => (await view("2")).comments.some((comment) => comment.body.includes("**Gates failed**")), "the gate failure on 2");
+  await until(async () => (await view("1")).state === "closed");
+  await until(async () => (await view("2")).comments.some((comment) => comment.body.includes("**Gates failed**")));
 
   assert.deepEqual(runner.merged, ["workbay/ticket-1"], "the failing branch never reaches the merger");
   await assert.rejects(git(repo, "merge-base", "--is-ancestor", "workbay/ticket-2", "main"));
