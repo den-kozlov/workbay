@@ -309,6 +309,8 @@ export async function startDaemon(options: {
   quietMs?: number;
   /** The checks before the executor starts: the problems found; by default `preflight` on the daemon's environment. */
   preflight?: (repo: string, config: RunConfig) => Promise<string[]>;
+  /** Watches a project's .workbay/ for saves of workflow.ts; `fs.watch` by default. */
+  watch?: typeof watch;
 }): Promise<Daemon> {
   const {
     home,
@@ -322,6 +324,7 @@ export async function startDaemon(options: {
     limits = claudeUsage(),
     limitMarginMs = resetMarginMs,
     preflight = runPreflight,
+    watch: watchDir = watch,
   } = options;
   const sandbox = options.sandbox ?? worktreeProvider(join(home, "worktrees"));
   const running = await runningDaemon(home);
@@ -1288,11 +1291,18 @@ export async function startDaemon(options: {
   function watchWorkflow(state: ProjectState): void {
     try {
       // Only workflow.ts counts: the tracker's files and the adapters' logs live beside it in .workbay/.
-      state.watcher = watch(join(state.project.path, ".workbay"), (_event, filename) => {
+      const watcher = watchDir(join(state.project.path, ".workbay"), (_event, filename) => {
         if (filename !== "workflow.ts") return;
         clearTimeout(state.reloadTimer);
         state.reloadTimer = setTimeout(() => void reload(state), reloadDebounceMs);
       });
+      // A lost watch ends hot reload of this project only; the last loaded workflow keeps running.
+      watcher.on("error", (error) => {
+        watcher.close();
+        state.configError = `workflow.ts is no longer watched: ${error.message}`;
+        void refresh(state);
+      });
+      state.watcher = watcher;
     } catch (error) {
       // No .workbay/ to watch: the worker's load error already tells the operator.
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
