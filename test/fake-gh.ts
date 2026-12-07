@@ -2,7 +2,8 @@
 // adapter runs from a store seeded in the JSON shape of `gh issue view --json`.
 import type { GhIssue, GhLinked, RunGh } from "../src/sources/github.ts";
 
-export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][] } {
+/** `issues` lets a test change an issue behind gh's back, without touching `updatedAt`. */
+export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][]; issues: Map<string, GhIssue> } {
   const issues = new Map(seed.map((issue) => [String(issue.number), structuredClone(issue)]));
   const calls: string[][] = [];
   let clock = 0;
@@ -18,6 +19,13 @@ export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][] } 
   };
   const options = (args: string[], name: string) => args.flatMap((arg, at) => (arg === name ? [args[at + 1]!] : []));
   const ref = (issue: GhIssue): GhLinked => ({ number: issue.number, state: issue.state });
+  // A blocker's state as gh reports it now, the seed's when the store lacks the issue.
+  const fresh = (links: GhLinked[]) => links.map((link) => ({ ...link, state: issues.get(String(link.number))?.state ?? link.state }));
+  // The relations `list` and `view` both report, derived from the store at the call.
+  const relations = (issue: GhIssue) => ({
+    subIssuesSummary: { total: issue.subIssues.nodes.length },
+    blockedBy: { nodes: fresh(issue.blockedBy.nodes) },
+  });
   const touch = (issue: GhIssue) => (issue.updatedAt = tick());
   const setParent = (child: GhIssue, parent: GhIssue) => {
     child.parent = ref(parent);
@@ -32,17 +40,19 @@ export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][] } 
     switch (command) {
       case "list":
         return JSON.stringify(
-          [...issues.values()].map(({ number, title, labels, state, assignees, updatedAt }) => ({
-            number,
-            title,
-            labels,
-            state,
-            assignees,
-            updatedAt,
+          [...issues.values()].map((issue) => ({
+            number: issue.number,
+            title: issue.title,
+            labels: issue.labels,
+            state: issue.state,
+            assignees: issue.assignees,
+            updatedAt: issue.updatedAt,
+            parent: issue.parent,
+            ...relations(issue),
           })),
         );
       case "view":
-        return JSON.stringify(get(id));
+        return JSON.stringify({ ...get(id), ...relations(get(id)) });
       case "edit": {
         const issue = get(id);
         const removed = options(args, "--remove-label");
@@ -85,6 +95,7 @@ export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][] } 
           assignees: [],
           updatedAt: tick(),
           parent: null,
+          subIssuesSummary: { total: 0 },
           subIssues: { nodes: [] },
           blockedBy: { nodes: [] },
           blocking: { nodes: [] },
@@ -99,5 +110,5 @@ export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][] } 
         throw new Error(`fake gh: unknown command ${args.join(" ")}`);
     }
   };
-  return { run, calls };
+  return { run, calls, issues };
 }

@@ -7,6 +7,7 @@
   "assignees": [{ "id": "U_1", "login": "alice", "name": "Alice" }],
   "updatedAt": "2026-12-01T09:30:00Z",
   "parent": { "id": "I_1", "number": 2, "state": "OPEN", "title": "Spec", "url": "https://github.com/acme/app/issues/2" },
+  "subIssuesSummary": { "total": 1, "completed": 1, "percentCompleted": 100 },
   "subIssues": {
     "nodes": [{ "id": "I_13", "number": 13, "state": "CLOSED", "title": "Lexer", "url": "https://github.com/acme/app/issues/13" }],
     "totalCount": 1
