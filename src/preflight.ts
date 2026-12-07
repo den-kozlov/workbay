@@ -1,7 +1,7 @@
 // The checks before the executor starts: each finds a problem that would
 // otherwise break the run halfway, and says what to do about it.
 import { execFile } from "node:child_process";
-import { readdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { access, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { RunConfig } from "./workflow.ts";
@@ -14,7 +14,7 @@ async function gitPath(repo: string, name: string): Promise<string> {
   return isAbsolute(path) ? path : join(repo, path);
 }
 
-const exists = (path: string) => readFile(path).then(() => true, (error: NodeJS.ErrnoException) => error.code === "EISDIR");
+const exists = (path: string) => access(path).then(() => true, () => false);
 
 function alive(pid: number): boolean {
   try {
@@ -42,7 +42,7 @@ export async function takeLock(repo: string): Promise<() => Promise<void>> {
 }
 
 /** The labels a `docs/agents/triage-labels.md` names in backticks. */
-export function labelsOf(markdown: string): Set<string> {
+function labelsOf(markdown: string): Set<string> {
   return new Set([...markdown.matchAll(/`([^`\s]+)`/g)].map((match) => match[1]!));
 }
 

@@ -279,7 +279,7 @@ export async function startDaemon(options: {
     quietMs = 10_000,
     limits = claudeUsage(),
     limitMarginMs = resetMarginMs,
-    preflight = (repo: string, config: RunConfig) => runPreflight(repo, config),
+    preflight = runPreflight,
   } = options;
   const sandbox = options.sandbox ?? worktreeProvider(join(home, "worktrees"));
   const running = await runningDaemon(home);
@@ -293,7 +293,7 @@ export async function startDaemon(options: {
   const sessions = new Map<string, Session>();
   /** What each active run may write to in the tracker, by run id. */
   const scopes = new Map<string, RunScope>();
-  /** Ends the executors' waits on close. */
+  /** Ends the executors' waits on close and on a stop. */
   const wakers = new Set<() => void>();
   let closed = false;
   /** The last reading of the plan windows, for the header. */
@@ -604,7 +604,7 @@ export async function startDaemon(options: {
     return state.worker.preStart({ role: name, ...input, proposed });
   }
 
-  /** Waits `ms`, or less when the daemon closes. */
+  /** Waits `ms`, or less when the daemon closes or an executor stops. */
   function sleep(ms: number): Promise<void> {
     return new Promise((resolve) => {
       const wake = () => {
