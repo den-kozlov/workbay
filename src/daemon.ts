@@ -588,11 +588,9 @@ export async function startDaemon(options: {
     const settings = await sessionSettings(session.cwd);
     view.status = "running";
     view.waiting = false;
-    delete view.error;
     view.title = titleOf(view);
     session.hooked = false;
-    session.store.reopen(view.id);
-    if (state.failures.delete(`failure:${view.id}`)) broadcast({ type: "inbox-changed" });
+    dropFailure(session);
     launch(state, session, { settings, resume: true });
     sendStatus(session);
     return view;
@@ -830,12 +828,16 @@ export async function startDaemon(options: {
 
   /** The operator retried: the failed turn's error and its inbox item go. */
   function clearTurnFailure(session: Session): void {
-    const { view } = session;
-    if (view.error === undefined) return;
+    if (session.view.error === undefined) return;
+    dropFailure(session);
+    broadcast({ type: "session-changed", session: session.view.id });
+  }
+
+  /** The session's error goes from its view, its stored row (reopened as running) and the inbox. */
+  function dropFailure({ view, store }: Session): void {
     delete view.error;
-    session.store.reopen(view.id);
+    store.reopen(view.id);
     if (projectNamed(view.project).failures.delete(`failure:${view.id}`)) broadcast({ type: "inbox-changed" });
-    broadcast({ type: "session-changed", session: view.id });
   }
 
   function addFailure(state: ProjectState, failure: Failure): void {
