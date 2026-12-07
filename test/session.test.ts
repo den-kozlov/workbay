@@ -185,8 +185,22 @@ test("the project's own hooks stay in the launch settings beside Workbay's", asy
   const workbay = { hooks: [{ type: "http", url: "http://daemon/api/hooks" }] };
   assert.equal(settings.model, "opus");
   assert.deepEqual(settings.hooks?.Stop, [workbay, { hooks: [own] }]);
-  assert.deepEqual(settings.hooks?.PreToolUse, [{ matcher: "Bash", hooks: [own] }]);
+  assert.deepEqual(settings.hooks?.PreToolUse, [workbay, { matcher: "Bash", hooks: [own] }]);
   for (const event of ["UserPromptSubmit", "StopFailure", "SessionStart", "SessionEnd"]) assert.deepEqual(settings.hooks?.[event], [workbay]);
+});
+
+test("the PreToolUse hook denies a write outside the session's cwd and lets one inside run", async () => {
+  const session = (await (await startTriage("3")).json()) as SessionView;
+  const pty = adapter.ptys.at(-1)!;
+  const cwd = pty.spawn.cwd;
+  const outside = (await (await hook(session.id, "PreToolUse", { cwd, tool_name: "Write", tool_input: { file_path: "/etc/hosts", content: "" } })).json()) as {
+    hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
+  };
+  assert.equal(outside.hookSpecificOutput?.permissionDecision, "deny");
+  assert.match(outside.hookSpecificOutput?.permissionDecisionReason ?? "", /\/etc\/hosts is outside the worktree/);
+  const inside = await (await hook(session.id, "PreToolUse", { cwd, tool_name: "Write", tool_input: { file_path: join(cwd, "a.txt"), content: "" } })).json();
+  assert.deepEqual(inside, {});
+  pty.exit(0);
 });
 
 test("Stop puts the session first in Now as waiting; UserPromptSubmit clears it; StopFailure fails it", async () => {

@@ -70,7 +70,9 @@ export default defineWorkflow({
 Read it whole, with its comments, its parent and its blockers: \`workbay task view {{TICKET}}\`.
 Work red-green-refactor, run the project's tests, and commit with \`Refs #{{TICKET}}\`.
 Tick each acceptance criterion you checked in the ticket body and comment the proof of each.
-End with <promise>COMPLETE</promise>, or with <promise>NEEDS-HUMAN</promise> after a comment that asks the human.`,
+End with <promise>COMPLETE</promise>, or with <promise>NEEDS-HUMAN</promise> after a comment that asks the human.
+
+{{AUTONOMY}}`,
     review: `Review the branch of ticket #{{TICKET}} in this worktree: \`workbay task view {{TICKET}}\`.
 Run the gates: {{GATES}}.
 Judge the architecture first. When its shape is wrong, change no code and answer <architecture>blocked</architecture>

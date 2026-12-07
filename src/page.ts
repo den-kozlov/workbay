@@ -162,6 +162,7 @@ function renderProject(project) {
       meta.append(el("span", "pill label", label));
     }
     if (ticket.substate !== undefined) meta.append(el("span", "pill substate", ticket.substate));
+    for (const flag of ticket.flags ?? []) meta.append(el("span", "pill flag", "⚠ " + flag));
     for (const id of blockers) meta.append(el("span", "pill blocker", "⛔ #" + id));
     if (ticket.blocking.length > 0) meta.append(el("span", "pill blocks", "blocks " + ticket.blocking.map((id) => "#" + id).join(", ")));
     for (const assignee of ticket.assignees) meta.append(el("span", "pill assignee", "👤 " + assignee));

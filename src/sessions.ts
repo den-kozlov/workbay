@@ -54,8 +54,8 @@ export function titleOf(session: Pick<SessionView, "project" | "ticket" | "actio
   return `${session.project} · #${session.ticket} · ${session.action} · ${session.status}`;
 }
 
-/** The hook events Workbay listens to; each comes to the daemon as an HTTP POST with the agent's session_id. */
-export const hookEvents = ["Stop", "UserPromptSubmit", "StopFailure", "SessionStart", "SessionEnd"] as const;
+/** The hook events Workbay listens to (`PreToolUse` keeps the agent in its cwd); each comes to the daemon as an HTTP POST with the agent's session_id. */
+export const hookEvents = ["Stop", "UserPromptSubmit", "StopFailure", "SessionStart", "SessionEnd", "PreToolUse"] as const;
 
 export type HookEvent = (typeof hookEvents)[number];
 
