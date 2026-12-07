@@ -25,19 +25,20 @@ export interface GhListed {
   labels: { name: string }[];
   assignees: { login: string }[];
   updatedAt: string;
+  parent: GhLinked | null;
+  subIssuesSummary: { total: number };
+  blockedBy: { nodes: GhLinked[] };
 }
 
 export interface GhIssue extends GhListed {
   body: string;
-  parent: GhLinked | null;
   subIssues: { nodes: GhLinked[] };
-  blockedBy: { nodes: GhLinked[] };
   blocking: { nodes: GhLinked[] };
   comments: { author: { login: string } | null; body: string; createdAt: string }[];
 }
 
-const listFields = "number,title,labels,state,assignees,updatedAt";
-const viewFields = `${listFields},body,parent,subIssues,blockedBy,blocking,comments`;
+const listFields = "number,title,labels,state,assignees,updatedAt,parent,subIssuesSummary,blockedBy";
+const viewFields = `${listFields},body,subIssues,blocking,comments`;
 
 /** `gh` or the repository lacks a feature the adapter needs. */
 export class GithubCapabilityError extends Error {}
@@ -60,8 +61,14 @@ function summaryOf(issue: GhListed): TicketSummary {
     assignees: issue.assignees.map((assignee) => assignee.login),
     updatedAt: issue.updatedAt,
   };
-  // GitHub bumps `updatedAt` on a comment, an edit and a new relation of the issue.
-  return { ...summary, changeKey: hashOf(JSON.stringify(summary)) };
+  // GitHub keeps `updatedAt` when a sub-issue is linked (seen on this repository)
+  // and may keep it when a blocker closes, so the key covers the relations too.
+  const relations = {
+    parent: issue.parent?.number ?? null,
+    subIssues: issue.subIssuesSummary.total,
+    blockedBy: issue.blockedBy.nodes.map((link) => [link.number, link.state]),
+  };
+  return { ...summary, changeKey: hashOf(JSON.stringify({ ...summary, ...relations })) };
 }
 
 const numbers = (links: GhLinked[]) => links.map((link) => String(link.number));

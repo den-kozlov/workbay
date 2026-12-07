@@ -149,7 +149,7 @@ test("github lists tickets with the cheap gh issue list and loads relations only
   const [listed] = await source.list();
 
   assert.deepEqual(calls, [
-    ["issue", "list", "--state", "all", "--limit", "1000", "--json", "number,title,labels,state,assignees,updatedAt", "--repo", "acme/app"],
+    ["issue", "list", "--state", "all", "--limit", "1000", "--json", "number,title,labels,state,assignees,updatedAt,parent,subIssuesSummary,blockedBy", "--repo", "acme/app"],
   ]);
   assert.equal((await source.view("12")).changeKey, listed?.changeKey);
   assert.deepEqual(calls[1], [
@@ -157,10 +157,52 @@ test("github lists tickets with the cheap gh issue list and loads relations only
     "view",
     "12",
     "--json",
-    "number,title,labels,state,assignees,updatedAt,body,parent,subIssues,blockedBy,blocking,comments",
+    "number,title,labels,state,assignees,updatedAt,parent,subIssuesSummary,blockedBy,body,subIssues,blocking,comments",
     "--repo",
     "acme/app",
   ]);
+});
+
+const keyOf = async (source: ReturnType<typeof github>, id: string) =>
+  (await source.list()).find((summary) => summary.id === id)?.changeKey;
+
+test("github changes the blocked ticket's changeKey when its blocker closes or reopens, updatedAt kept", async () => {
+  const { run, calls, issues } = fakeGh();
+  const source = github({ repo: "acme/app", run });
+  const { id: a } = await source.create({ title: "A", body: "" });
+  const { id: b } = await source.create({ title: "B", body: "" });
+  await source.linkBlocker(a, b);
+  const open = await keyOf(source, a);
+  const updatedAt = issues.get(a)!.updatedAt;
+
+  issues.get(b)!.state = "CLOSED";
+  calls.length = 0;
+  const closed = await keyOf(source, a);
+
+  assert.equal(calls.length, 1);
+  assert.notEqual(closed, open);
+  assert.equal(issues.get(a)!.updatedAt, updatedAt);
+  assert.deepEqual((await source.view(a)).blockedBy, []);
+  assert.equal((await source.view(a)).changeKey, closed);
+
+  issues.get(b)!.state = "OPEN";
+  assert.notEqual(await keyOf(source, a), closed);
+});
+
+test("github changes the changeKey of parent and child when a sub-issue is linked, updatedAt kept", async () => {
+  const { run, issues } = fakeGh();
+  const source = github({ repo: "acme/app", run });
+  const { id: parent } = await source.create({ title: "Spec", body: "" });
+  const { id: child } = await source.create({ title: "Part", body: "" });
+  const before = [await keyOf(source, parent), await keyOf(source, child)];
+  const updatedAt = [issues.get(parent)!.updatedAt, issues.get(child)!.updatedAt];
+
+  issues.get(child)!.parent = { number: Number(parent), state: "OPEN" };
+  issues.get(parent)!.subIssues.nodes.push({ number: Number(child), state: "OPEN" });
+
+  assert.notEqual(await keyOf(source, parent), before[0]);
+  assert.notEqual(await keyOf(source, child), before[1]);
+  assert.deepEqual([issues.get(parent)!.updatedAt, issues.get(child)!.updatedAt], updatedAt);
 });
 
 test("github reads the relations of a gh issue view fixture and drops closed blockers", async () => {
