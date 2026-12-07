@@ -814,8 +814,9 @@ export async function startDaemon(options: {
   }
 
   /**
-   * The merger merges the branches not yet in the base (git tells, not a state file); then each merged ticket
-   * is closed with its branch and worktree, or, when its run needed the human, stays open with the question.
+   * The merger merges the branches not yet in the base (git tells, not a state file); plugins get mergeDone
+   * with the merged branches; then each merged ticket is closed with its branch and worktree, or, when its run
+   * needed the human, stays open with the question.
    */
   async function merge(state: ProjectState, tickets: ({ ticket: string } & Ending)[]): Promise<void> {
     const config = await state.worker.runConfig();
@@ -842,7 +843,9 @@ export async function startDaemon(options: {
       });
     }
     const done: typeof tickets = [];
-    for (const ending of tickets) if (await merged(ending.ticket)) done.push(ending);
+    for (const ending of tickets) {
+      if (await merged(ending.ticket)) done.push(ending);
+    }
     if (done.length > 0) await lifecycle(state, "mergeDone", { merged: done.map(({ ticket }) => branchOf(ticket)) });
     for (const { ticket, signal, question } of done) {
       if (signal === "NEEDS-HUMAN") {
