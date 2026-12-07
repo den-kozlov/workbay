@@ -633,8 +633,7 @@ export async function startDaemon(options: {
     return (state.store ??= new RunStore(state.project.path));
   }
 
-  /** The sessions of the project's SQLite; the ones the last daemon left running died with it. */
-  /** Sessions and open questions come back from SQLite after a restart. */
+  /** The sessions and open questions of the project's SQLite; the sessions the last daemon left running died with it. */
   async function restoreSessions(state: ProjectState): Promise<void> {
     if (!existsSync(databaseOf(state.project.path))) return;
     const store = storeOf(state);
