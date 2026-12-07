@@ -46,8 +46,12 @@ function taskServer(perform: Perform): McpServer {
   );
   server.registerTool(
     "needs-human",
-    { description: "Ask the human a question on the run's ticket.", inputSchema: { id, question: z.string() } },
-    ({ id, question }) => reply(perform, { op: "needs-human", id, question }),
+    {
+      description: "Ask the human a question on the run's ticket, with the steps done, the options and the one you recommend; then end the run.",
+      inputSchema: { id, question: z.string(), steps: z.array(z.string()).optional(), options: z.array(z.string()).optional(), recommended: z.string().optional() },
+    },
+    ({ id, question, steps = [], options = [], recommended }) =>
+      reply(perform, { op: "needs-human", id, question, steps, options, ...(recommended === undefined ? {} : { recommended }) }),
   );
   return server;
 }

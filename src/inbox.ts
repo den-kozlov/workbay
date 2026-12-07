@@ -1,8 +1,23 @@
 // The inbox: everything that waits for the operator, across projects, in the
 // order the project's `priority(item)` gives.
 
-/** `waiting`: a PTY session waits for input; `failure`: a run or a session failed; `follow-up`: an open follow-up ticket. */
-export type InboxKind = "waiting" | "failure" | "follow-up";
+/**
+ * `waiting`: a PTY session waits for input; `question`: an AFK run asked the operator; `failure`: a run or a session failed;
+ * `follow-up`: an open follow-up ticket.
+ */
+export type InboxKind = "waiting" | "question" | "failure" | "follow-up";
+
+/** What an AFK agent asks with `workbay task needs-human`. */
+export interface Question {
+  question: string;
+  /** What the agent already did. */
+  steps: string[];
+  options: string[];
+  recommended?: string;
+}
+
+/** Where the operator sends the ticket with the answer: back to the agents or to triage. */
+export type AnswerRoute = "agent" | "triage";
 
 export interface InboxItem {
   id: string;
@@ -15,6 +30,9 @@ export interface InboxItem {
   blocking: number;
   /** The session to open, for a waiting or failed session. */
   url?: string;
+  /** The question of a `question` item, with the ticket's parents, nearest first. */
+  question?: Question;
+  parents?: { id: string; title: string }[];
   since: string;
 }
 
@@ -23,9 +41,10 @@ export interface InboxSection {
   items: InboxItem[];
 }
 
-/** Waiting PTY sessions, then failures by the number of tickets they block, then follow-ups. Higher comes first. */
+/** Waiting PTY sessions, then questions, then failures by the number of tickets they block, then follow-ups. Higher comes first. */
 export function defaultPriority(item: InboxItem): number {
   if (item.kind === "waiting") return 2_000_000;
+  if (item.kind === "question") return 1_500_000;
   if (item.kind === "failure") return 1_000_000 + item.blocking;
   return item.blocking;
 }
