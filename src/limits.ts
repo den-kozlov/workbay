@@ -54,7 +54,7 @@ export interface LimitGate {
 export function limitedRunner(runner: AgentRunner, gate: LimitGate): AgentRunner {
   return {
     async run(run: AgentRun) {
-      while (!gate.stopped()) {
+      while (!gate.stopped() && run.signal?.aborted !== true) {
         const wait = await nextWait(gate);
         if (wait === undefined) break;
         await gate.wait(wait.ms, wait.reason);

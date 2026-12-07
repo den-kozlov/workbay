@@ -15,6 +15,8 @@ export interface AgentRun {
   env: Record<string, string>;
   /** The daemon MCP server of this run, with the operations of `workbay task …`; the planner has none. */
   mcpUrl?: string;
+  /** Cuts the run: a hard stop of the executor. */
+  signal?: AbortSignal;
 }
 
 export interface AgentOutcome {
@@ -41,10 +43,13 @@ export function signalOf(output: string): Pick<AgentOutcome, "signal" | "questio
 
 /** Runs Claude Code through the Agent SDK; the worktree is the agent's whole world, so permissions are bypassed (D9). */
 export const claudeAgentRunner: AgentRunner = {
-  async run({ cwd, prompt, model, effort, timeoutMs, env, mcpUrl }) {
+  async run({ cwd, prompt, model, effort, timeoutMs, env, mcpUrl, signal }) {
     let output = "";
     let sessionId: string | undefined;
     const abortController = new AbortController();
+    const stop = () => abortController.abort(new Error("the executor was stopped hard"));
+    if (signal?.aborted) stop();
+    signal?.addEventListener("abort", stop);
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => abortController.abort(new Error(`the agent ran past ${timeoutMs} ms`)), timeoutMs);
     try {
       for await (const message of query({
@@ -68,6 +73,7 @@ export const claudeAgentRunner: AgentRunner = {
       }
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
     }
     return { output, ...signalOf(output), ...(sessionId === undefined ? {} : { sessionId }) };
   },

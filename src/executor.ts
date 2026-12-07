@@ -59,7 +59,10 @@ export interface ExecutorHost {
   settings(): Promise<{ parallelism: number; maxPlannerFailures: number }>;
   /** Waits `ms`, or less when the executor stops. */
   idle(ms: number): Promise<void>;
+  /** A soft or hard stop: no new ticket starts; the ones in flight finish their implementer and reviewer. */
   stopped(): boolean;
+  /** A hard stop: the agents were cut and nothing is merged; the branches stay for the next start. */
+  halted(): boolean;
   /** Tells the plugins; never throws. */
   lifecycle<Event extends LifecycleEvent>(event: Event, info: LifecycleInfo[Event]): Promise<void>;
 }
@@ -111,18 +114,19 @@ export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Prom
     }
     idleKey = undefined;
     const sound = new Set<string>();
-    await pool(planned, parallelism, async (id) => {
-      if ((await host.implement(id)) && (await host.review(id))) sound.add(id);
+    await pool(planned, parallelism, () => host.stopped(), async (id) => {
+      if ((await host.implement(id)) && !host.halted() && (await host.review(id))) sound.add(id);
     });
-    if (sound.size > 0) await host.merge(planned.filter((id) => sound.has(id)));
+    if (sound.size > 0 && !host.halted()) await host.merge(planned.filter((id) => sound.has(id)));
     return true;
   }
 }
 
-async function pool(items: string[], size: number, work: (item: string) => Promise<void>): Promise<void> {
+/** Runs `work` on the items, `size` at once; once `stopped`, no further item starts. */
+async function pool(items: string[], size: number, stopped: () => boolean, work: (item: string) => Promise<void>): Promise<void> {
   const queue = [...items];
   const worker = async () => {
-    for (let item = queue.shift(); item !== undefined; item = queue.shift()) await work(item);
+    for (let item = queue.shift(); item !== undefined && !stopped(); item = queue.shift()) await work(item);
   };
   await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
 }

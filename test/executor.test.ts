@@ -72,7 +72,7 @@ async function stand(tickets: TicketInput[], runner: AgentRunner, executor = `{ 
   for (const args of [["init", "-q", "-b", "main"], ["add", ".gitignore"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]]) {
     await exec("git", args, { cwd: repo });
   }
-  const daemon = await startDaemon({ home, pollMs: 50, idleMs: 20, runner, ...(adapter === undefined ? {} : { adapter }) });
+  const daemon = await startDaemon({ home, pollMs: 50, idleMs: 20, runner, preflight: async () => [], ...(adapter === undefined ? {} : { adapter }) });
   daemons.push(daemon);
   const idles: number[] = [];
   const socket = new WebSocket(`${daemon.url.replace("http", "ws")}/api/events`);
@@ -82,6 +82,7 @@ async function stand(tickets: TicketInput[], runner: AgentRunner, executor = `{ 
   });
   await new Promise((resolve) => socket.on("open", resolve));
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
+  await fetch(`${daemon.url}/api/projects/omega/executor/start`, { method: "POST" });
   return { repo, daemon, idles };
 }
 

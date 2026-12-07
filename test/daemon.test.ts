@@ -36,6 +36,7 @@ test("an added project shows its tracker tickets with the stage from stateOf", a
           { id: "3", title: "Old work", stage: "needs-triage" },
         ],
         stages: {},
+        executor: { status: "stopped" },
       },
     ],
   );

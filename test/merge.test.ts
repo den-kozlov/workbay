@@ -88,9 +88,10 @@ test("implement → review → merge → close: the orchestrator closes merged t
   await git(repo, "add", ".gitignore");
   await git(repo, "commit", "-q", "-m", "init");
   const runner = new ScriptedRunner(repo);
-  const daemon = await startDaemon({ home, pollMs: 50, idleMs: 20, runner });
+  const daemon = await startDaemon({ home, pollMs: 50, idleMs: 20, runner, preflight: async () => [] });
   daemons.push(daemon);
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
+  await fetch(`${daemon.url}/api/projects/omega/executor/start`, { method: "POST" });
   const view = async (id: string) => (await (await fetch(`${daemon.url}/api/projects/omega/tasks/${id}`)).json()) as Ticket;
   const branch = async (id: string) => (await git(repo, "branch", "--list", `workbay/ticket-${id}`)).stdout.trim();
   const worktree = join(home, "worktrees", "omega");

@@ -20,6 +20,7 @@ import { claudeAgentAdapter, hookEvents, launchSettings, MalformedSettings, proj
 import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
 import { claudeUsage, limitedRunner, limitStops, resetMarginMs, type LimitSource, type LimitWindows } from "./limits.ts";
+import { preflight as runPreflight, takeLock } from "./preflight.ts";
 import { OutOfScope, performTask, type RunScope, type TaskOperation } from "./tasks.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
@@ -139,7 +140,23 @@ interface ProjectState {
   store?: RunStore;
   /** Tickets whose run ended with a signal: the executor does not take them again. */
   settled: Set<string>;
+  /** The running executor; it ends after a stop. */
   executor?: Promise<void>;
+  /** The stop the operator asked for, while the executor winds down. */
+  stop?: StopMode;
+  /** Cuts the executor's agents on a hard stop. */
+  abort?: AbortController;
+  /** What the last failed preflight found. */
+  problems?: string[];
+}
+
+export type StopMode = "soft" | "hard";
+
+/** The executor of a project as the page sees it. */
+export interface ExecutorView {
+  status: "stopped" | "running" | "stopping";
+  stop?: StopMode;
+  problems?: string[];
 }
 
 class HttpError extends Error {
@@ -248,6 +265,8 @@ export async function startDaemon(options: {
   limitMarginMs?: number;
   /** How long a session's PTY stays quiet before it counts as waiting, when no hook ever came. */
   quietMs?: number;
+  /** The checks before the executor starts: the problems found; by default `preflight` on the daemon's environment. */
+  preflight?: (repo: string, config: RunConfig) => Promise<string[]>;
 }): Promise<Daemon> {
   const {
     home,
@@ -260,6 +279,7 @@ export async function startDaemon(options: {
     quietMs = 10_000,
     limits = claudeUsage(),
     limitMarginMs = resetMarginMs,
+    preflight = (repo: string, config: RunConfig) => runPreflight(repo, config),
   } = options;
   const sandbox = options.sandbox ?? worktreeProvider(join(home, "worktrees"));
   const running = await runningDaemon(home);
@@ -426,7 +446,8 @@ export async function startDaemon(options: {
     return { limits: limitWindows === undefined ? null : { ...limitWindows, stops: limitStops }, plugins: plugins.flat() };
   }
 
-  function startRun(state: ProjectState, ticket: string): { view: RunView; done: Promise<Ending> } {
+  /** An implementer run on the ticket; the executor's `signal` cuts it on a hard stop. */
+  function startRun(state: ProjectState, ticket: string, signal?: AbortSignal): { view: RunView; done: Promise<Ending> } {
     if (hasActiveRun(state.project.name, ticket)) throw new HttpError(409, `ticket ${ticket} already has a run`);
     const view: RunView = {
       id: randomUUID(),
@@ -449,7 +470,7 @@ export async function startDaemon(options: {
     };
     runs.set(view.id, view);
     scopes.set(view.id, { ticket, created: new Set() });
-    const done = executeRun(state, store, view, publish).finally(() => {
+    const done = executeRun(state, store, view, publish, signal).finally(() => {
       if (view.status === "complete" || view.status === "needs-human") state.settled.add(ticket);
       runs.delete(view.id);
       scopes.delete(view.id);
@@ -571,6 +592,7 @@ export async function startDaemon(options: {
       cwd: state.project.path,
       prompt: template.replaceAll("{{TICKETS}}", JSON.stringify(tickets)),
       ...options,
+      ...cut(state),
     });
     return output;
   }
@@ -612,7 +634,7 @@ export async function startDaemon(options: {
         async implement(ticket) {
           // A run started by hand on the ticket in the meantime answers 409; that ticket is busy anyway.
           if (hasActiveRun(project, ticket)) return false;
-          const ending = await startRun(state, ticket).done;
+          const ending = await startRun(state, ticket, state.abort?.signal).done;
           if (ending.signal === undefined) return false;
           endings.set(ticket, ending);
           return true;
@@ -630,7 +652,8 @@ export async function startDaemon(options: {
           broadcast({ type: "executor", project, event: "idle", waitMs: ms });
           return sleep(ms);
         },
-        stopped: () => closed,
+        stopped: () => closed || state.stop !== undefined,
+        halted: () => state.stop === "hard",
         lifecycle: (event, info) => lifecycle(state, event, info),
       },
       idleMs,
@@ -714,6 +737,7 @@ export async function startDaemon(options: {
       model: role.model,
       ...(role.effort === undefined ? {} : { effort: role.effort }),
       env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: ticket },
+      ...cut(state),
     });
     const verdict = verdictOf(output);
     if (verdict.sound) return true;
@@ -747,6 +771,7 @@ export async function startDaemon(options: {
         model: role.model,
         ...(role.effort === undefined ? {} : { effort: role.effort }),
         env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name },
+        ...cut(state),
       });
     }
     for (const { ticket, signal, question } of tickets) {
@@ -762,7 +787,7 @@ export async function startDaemon(options: {
   }
 
   /** One implementer pass in the ticket's worktree, castle-keep's implement step. */
-  async function executeRun(state: ProjectState, store: RunStore, view: RunView, publish: (event: RunEvent) => void): Promise<Ending> {
+  async function executeRun(state: ProjectState, store: RunStore, view: RunView, publish: (event: RunEvent) => void, stopSignal?: AbortSignal): Promise<Ending> {
     const run = view.id;
     publish({ type: "run-start", run, ticket: view.ticket, role: view.role });
     try {
@@ -782,7 +807,7 @@ export async function startDaemon(options: {
       const agentEnv = { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket, WORKBAY_RUN: run };
       const { note, ...options } = await startOptions(state, "implementer", role, agentEnv, ticket);
       publish({ type: "agent-start", run, role: view.role, model: options.model, ...(note === undefined ? {} : { note }) });
-      const outcome = await agents.run({ cwd: env.path, prompt: template.replaceAll("{{TICKET}}", view.ticket), ...options, mcpUrl: `${url}/api/runs/${run}/mcp` });
+      const outcome = await agents.run({ cwd: env.path, prompt: template.replaceAll("{{TICKET}}", view.ticket), ...options, mcpUrl: `${url}/api/runs/${run}/mcp`, ...(stopSignal === undefined ? {} : { signal: stopSignal }) });
       const { signal, question } = outcome;
       const ending: Ending = { ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) };
       publish({ type: "agent-end", run, ...ending });
@@ -884,7 +909,59 @@ export async function startDaemon(options: {
     // A worker that fails to load leaves no stages; the poll reports its error.
     state.stages = await state.worker.stages().catch(() => ({}));
     await refresh(state);
-    state.executor = startExecutor(state);
+  }
+
+  /** The executor's agents get the hard stop's signal. */
+  function cut(state: ProjectState): { signal?: AbortSignal } {
+    return state.abort === undefined ? {} : { signal: state.abort.signal };
+  }
+
+  function executorView(state: ProjectState): ExecutorView {
+    const status = state.executor === undefined ? "stopped" : state.stop === undefined ? "running" : "stopping";
+    return { status, ...(state.stop === undefined ? {} : { stop: state.stop }), ...(state.problems === undefined ? {} : { problems: state.problems }) };
+  }
+
+  function projectView(state: ProjectState): ProjectView & { executor: ExecutorView } {
+    return { ...state.view, executor: executorView(state) };
+  }
+
+  function executorChanged(state: ProjectState): void {
+    broadcast({ type: "executor", project: state.project.name, event: "status", ...executorView(state) });
+  }
+
+  /** Starts the project's executor after the preflight; its problems answer 422 and leave it stopped. */
+  async function launch(state: ProjectState): Promise<void> {
+    if (state.executor !== undefined) throw new HttpError(409, `the executor of ${state.project.name} is already running`);
+    const config = await state.worker.runConfig();
+    if (config.executor === undefined) throw new HttpError(400, `the workflow of ${state.project.name} has no executor`);
+    const problems = await preflight(state.project.path, config);
+    if (problems.length > 0) {
+      state.problems = problems;
+      executorChanged(state);
+      throw new HttpError(422, `preflight failed: ${problems.join("; ")}`);
+    }
+    const release = await takeLock(state.project.path);
+    state.problems = undefined;
+    state.stop = undefined;
+    state.abort = new AbortController();
+    state.executor = startExecutor(state).finally(async () => {
+      await release();
+      state.executor = undefined;
+      state.stop = undefined;
+      state.abort = undefined;
+      executorChanged(state);
+    });
+    executorChanged(state);
+  }
+
+  /** Soft: no new agent starts, the ones running finish and the sound branches merge. Hard: the agents are cut, nothing merges. */
+  function halt(state: ProjectState, mode: StopMode): void {
+    if (state.executor === undefined) throw new HttpError(409, `the executor of ${state.project.name} is not running`);
+    if (state.stop !== "hard") state.stop = mode;
+    if (mode === "hard") state.abort?.abort();
+    // The idle and limit waits end; the loop sees the stop.
+    for (const wake of wakers) wake();
+    executorChanged(state);
   }
 
   function watchWorkflow(state: ProjectState): void {
@@ -959,6 +1036,17 @@ export async function startDaemon(options: {
       const state = projectNamed(run.project);
       const scope = scopeOf(name, run.project);
       await serveMcp(request, response, (operation) => perform(state, operation, scope));
+    } else if (request.method === "POST" && api === "api" && collection === "projects" && name !== undefined && kind === "executor" && rest.length === 1) {
+      const state = projectNamed(name);
+      if (rest[0] === "start") await launch(state);
+      else if (rest[0] === "stop") {
+        const mode = stringField(await readBody(request), "mode");
+        if (mode !== "soft" && mode !== "hard") throw new HttpError(400, "body.mode must be soft or hard");
+        halt(state, mode);
+      } else throw new HttpError(404, "not found");
+      json(202, executorView(state));
+    } else if (request.method === "GET" && api === "api" && collection === "projects" && name !== undefined && kind === "executor" && rest.length === 0) {
+      json(200, executorView(projectNamed(name)));
     } else if (request.method === "GET" && path === "/api/header") {
       json(200, await header());
     } else if (request.method === "GET" && path === "/api/runs") {
@@ -986,7 +1074,7 @@ export async function startDaemon(options: {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(page);
     } else if (request.method === "GET" && request.url === "/api/projects") {
-      json(200, [...projects.values()].map((state) => state.view));
+      json(200, [...projects.values()].map(projectView));
     } else if (request.method === "POST" && request.url === "/api/projects") {
       let body = "";
       for await (const chunk of request) body += chunk;
