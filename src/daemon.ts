@@ -55,6 +55,11 @@ export async function runningDaemon(home: string): Promise<DaemonInfo | undefine
   }
 }
 
+function sendJson(response: ServerResponse, status: number, body: unknown): void {
+  response.writeHead(status, { "content-type": "application/json" });
+  response.end(JSON.stringify(body));
+}
+
 interface ProjectState {
   project: Project;
   worker: ProjectWorker;
@@ -68,10 +73,7 @@ export async function startDaemon(options: { home: string; port?: number; pollMs
 
   const projects = new Map<string, ProjectState>();
   const server = createServer((request, response) => {
-    route(request, response).catch((error: unknown) => {
-      response.writeHead(500, { "content-type": "application/json" });
-      response.end(JSON.stringify({ error: String(error) }));
-    });
+    route(request, response).catch((error: unknown) => sendJson(response, 500, { error: String(error) }));
   });
   const sockets = new WebSocketServer({ server, path: "/api/events" });
 
@@ -106,10 +108,7 @@ export async function startDaemon(options: { home: string; port?: number; pollMs
   }
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const json = (status: number, body: unknown) => {
-      response.writeHead(status, { "content-type": "application/json" });
-      response.end(JSON.stringify(body));
-    };
+    const json = (status: number, body: unknown) => sendJson(response, status, body);
     if (request.method === "GET" && request.url === "/") {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(page);

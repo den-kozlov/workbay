@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
 import { startDaemon } from "../src/daemon.ts";
 import { listProjects } from "../src/registry.ts";
@@ -60,4 +63,21 @@ test("a project whose workflow fails to load shows the error", async () => {
   assert.equal(response.status, 201);
   const body = (await response.json()) as { error?: string };
   assert.match(body.error ?? "", /workflow worker exited/);
+});
+
+test("a project whose worker dies after loading shows the error and the daemon keeps serving", async () => {
+  const path = await stand.makeProject("epsilon", []);
+  await writeFile(
+    join(path, ".workbay", "workflow.ts"),
+    `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({ source: memory([]), stateOf: () => "none" });
+setTimeout(() => process.exit(3), 100);
+`,
+  );
+  await stand.addProject(path);
+
+  await sleep(300);
+
+  const epsilon = ((await stand.projects()) as { name: string; error?: string }[]).find((p) => p.name === "epsilon");
+  assert.match(epsilon?.error ?? "", /workflow worker exited with code 3/);
 });

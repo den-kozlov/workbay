@@ -12,6 +12,8 @@ export type RpcResponse =
   | { id: number; result: unknown }
   | { id: number; error: string };
 
+export type WorkerMessage = RpcResponse | { ready: true };
+
 const projectPath = process.argv[2];
 if (projectPath === undefined || process.send === undefined) {
   throw new Error("worker.ts runs as a forked child: fork(worker.ts, [projectPath])");
@@ -41,4 +43,4 @@ process.on("message", (request: RpcRequest) => {
     (error: unknown) => send({ id: request.id, error: String(error) } satisfies RpcResponse),
   );
 });
-send({ ready: true });
+send({ ready: true } satisfies WorkerMessage);

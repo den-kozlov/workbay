@@ -1,13 +1,14 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import type { RpcCall, RpcResponse } from "./worker.ts";
+import type { RpcCall, WorkerMessage } from "./worker.ts";
 import type { Ticket } from "./workflow.ts";
 
 export class ProjectWorker {
   private readonly child: ChildProcess;
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   private nextId = 1;
-  readonly ready: Promise<void>;
+  private exited?: Error;
+  private readonly ready: Promise<void>;
 
   constructor(projectPath: string) {
     this.child = fork(fileURLToPath(new URL("./worker.ts", import.meta.url)), [projectPath], {
@@ -17,7 +18,7 @@ export class ProjectWorker {
     let stderr = "";
     this.child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
     this.ready = new Promise((resolve, reject) => {
-      this.child.on("message", (message: RpcResponse | { ready: true }) => {
+      this.child.on("message", (message: WorkerMessage) => {
         if ("ready" in message) return resolve();
         const call = this.pending.get(message.id);
         if (call === undefined) return;
@@ -27,6 +28,7 @@ export class ProjectWorker {
       });
       this.child.on("exit", (code) => {
         const error = new Error(`workflow worker exited with code ${code}: ${stderr.trim()}`);
+        this.exited = error;
         reject(error);
         for (const call of this.pending.values()) call.reject(error);
         this.pending.clear();
@@ -36,6 +38,7 @@ export class ProjectWorker {
 
   private async call(request: RpcCall): Promise<unknown> {
     await this.ready;
+    if (this.exited !== undefined) throw this.exited;
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
