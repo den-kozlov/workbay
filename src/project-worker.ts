@@ -1,0 +1,57 @@
+import { fork, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import type { RpcCall, RpcResponse } from "./worker.ts";
+import type { Ticket } from "./workflow.ts";
+
+export class ProjectWorker {
+  private readonly child: ChildProcess;
+  private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+  private nextId = 1;
+  readonly ready: Promise<void>;
+
+  constructor(projectPath: string) {
+    this.child = fork(fileURLToPath(new URL("./worker.ts", import.meta.url)), [projectPath], {
+      execArgv: ["--import", "tsx"],
+      stdio: ["ignore", "inherit", "pipe", "ipc"],
+    });
+    let stderr = "";
+    this.child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    this.ready = new Promise((resolve, reject) => {
+      this.child.on("message", (message: RpcResponse | { ready: true }) => {
+        if ("ready" in message) return resolve();
+        const call = this.pending.get(message.id);
+        if (call === undefined) return;
+        this.pending.delete(message.id);
+        if ("error" in message) call.reject(new Error(message.error));
+        else call.resolve(message.result);
+      });
+      this.child.on("exit", (code) => {
+        const error = new Error(`workflow worker exited with code ${code}: ${stderr.trim()}`);
+        reject(error);
+        for (const call of this.pending.values()) call.reject(error);
+        this.pending.clear();
+      });
+    });
+  }
+
+  private async call(request: RpcCall): Promise<unknown> {
+    await this.ready;
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.child.send({ ...request, id });
+    });
+  }
+
+  listTickets(): Promise<Ticket[]> {
+    return this.call({ method: "listTickets" }) as Promise<Ticket[]>;
+  }
+
+  stateOf(ticket: Ticket): Promise<string> {
+    return this.call({ method: "stateOf", ticket }) as Promise<string>;
+  }
+
+  stop(): void {
+    this.child.kill();
+  }
+}

@@ -1,0 +1,44 @@
+// Child process of the daemon, one per project: it loads the project's
+// `.workbay/workflow.ts` and answers RPC calls over the IPC channel (D17).
+import { createJiti } from "jiti";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Ticket, Workflow } from "./workflow.ts";
+
+export type RpcCall = { method: "listTickets" } | { method: "stateOf"; ticket: Ticket };
+export type RpcRequest = RpcCall & { id: number };
+
+export type RpcResponse =
+  | { id: number; result: unknown }
+  | { id: number; error: string };
+
+const projectPath = process.argv[2];
+if (projectPath === undefined || process.send === undefined) {
+  throw new Error("worker.ts runs as a forked child: fork(worker.ts, [projectPath])");
+}
+const send = process.send.bind(process);
+
+const jiti = createJiti(import.meta.url, {
+  moduleCache: false,
+  alias: { workbay: fileURLToPath(new URL("./index.ts", import.meta.url)) },
+});
+const workflow = await jiti.import<Workflow>(join(projectPath, ".workbay", "workflow.ts"), {
+  default: true,
+});
+
+async function handle(request: RpcRequest): Promise<unknown> {
+  switch (request.method) {
+    case "listTickets":
+      return workflow.source.list();
+    case "stateOf":
+      return workflow.stateOf(request.ticket);
+  }
+}
+
+process.on("message", (request: RpcRequest) => {
+  handle(request).then(
+    (result) => send({ id: request.id, result } satisfies RpcResponse),
+    (error: unknown) => send({ id: request.id, error: String(error) } satisfies RpcResponse),
+  );
+});
+send({ ready: true });
