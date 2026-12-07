@@ -901,7 +901,8 @@ export async function startDaemon(options: {
       const agentEnv = { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket, WORKBAY_RUN: run };
       const { note, ...options } = await startOptions(state, "implementer", role, agentEnv, ticket);
       publish({ type: "agent-start", run, role: view.role, model: options.model, ...(note === undefined ? {} : { note }) });
-      const outcome = await agents.run({ cwd: env.path, prompt: template.replaceAll("{{TICKET}}", view.ticket).replaceAll("{{VERIFICATION}}", planText(plan)), ...options, mcpUrl: `${url}/api/runs/${run}/mcp`, ...(stopSignal === undefined ? {} : { signal: stopSignal }) });
+      const prompt = template.replaceAll("{{TICKET}}", view.ticket).replaceAll("{{VERIFICATION}}", planText(plan));
+      const outcome = await agents.run({ cwd: env.path, prompt, ...options, mcpUrl: `${url}/api/runs/${run}/mcp`, ...(stopSignal === undefined ? {} : { signal: stopSignal }) });
       const { signal, question } = outcome;
       const ending: Ending = { ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) };
       publish({ type: "agent-end", run, ...ending });
