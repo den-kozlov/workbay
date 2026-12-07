@@ -3,9 +3,9 @@
 
 /**
  * `waiting`: a PTY session waits for input; `question`: an AFK run asked the operator; `failure`: a run or a session failed;
- * `follow-up`: an open follow-up ticket.
+ * `follow-up`: an open follow-up ticket; `flag`: a run flagged as risky; `loop`: a ticket that took too many fix runs.
  */
-export type InboxKind = "waiting" | "question" | "failure" | "follow-up";
+export type InboxKind = "waiting" | "question" | "failure" | "follow-up" | "flag" | "loop";
 
 /** What an AFK agent asks with `workbay task needs-human`. */
 export interface Question {
@@ -41,11 +41,12 @@ export interface InboxSection {
   items: InboxItem[];
 }
 
-/** Waiting PTY sessions, then questions, then failures by the number of tickets they block, then follow-ups. Higher comes first. */
+/** Waiting PTY sessions, then questions, then failures and loops, then flags, each by the tickets they block, then follow-ups. Higher comes first. */
 export function defaultPriority(item: InboxItem): number {
   if (item.kind === "waiting") return 2_000_000;
   if (item.kind === "question") return 1_500_000;
-  if (item.kind === "failure") return 1_000_000 + item.blocking;
+  if (item.kind === "failure" || item.kind === "loop") return 1_000_000 + item.blocking;
+  if (item.kind === "flag") return 500_000 + item.blocking;
   return item.blocking;
 }
 

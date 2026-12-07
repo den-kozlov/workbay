@@ -1,6 +1,7 @@
 // AFK agent runs (D12): the daemon hands an agent a prompt in a worktree and
 // reads the signal it ends with, as castle-keep did.
 import { query, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
+import { sdkHooks } from "./autonomy.ts";
 
 export type Signal = "COMPLETE" | "NEEDS-HUMAN";
 
@@ -41,7 +42,7 @@ export function signalOf(output: string): Pick<AgentOutcome, "signal" | "questio
   return {};
 }
 
-/** Runs Claude Code through the Agent SDK; the worktree is the agent's whole world, so permissions are bypassed (D9). */
+/** Runs Claude Code through the Agent SDK; the worktree is the agent's whole world, so permissions are bypassed and a PreToolUse hook keeps it there (D9). */
 export const claudeAgentRunner: AgentRunner = {
   async run({ cwd, prompt, model, effort, timeoutMs, env, mcpUrl, signal }) {
     let output = "";
@@ -63,6 +64,7 @@ export const claudeAgentRunner: AgentRunner = {
           ...(mcpUrl === undefined ? {} : { mcpServers: { workbay: { type: "http", url: mcpUrl } } }),
           permissionMode: "bypassPermissions",
           allowDangerouslySkipPermissions: true,
+          hooks: sdkHooks(cwd),
         },
       })) {
         sessionId = message.session_id;

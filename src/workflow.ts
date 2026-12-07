@@ -54,6 +54,7 @@ export interface Workflow {
    * Prompt templates by step; `{{TICKET}}` stands for the ticket id, `{{TICKETS}}` in `plan` for the ready tickets as JSON,
    * `{{BRANCHES}}` in `merge` for the branches to merge as JSON, `{{GATES}}` in `review` and `merge` for the gates,
    * `{{VERIFICATION}}` in `implement` for the ticket's verification plan (its acceptance criteria and `## Verification`);
+   * `{{AUTONOMY}}` in `implement` for when the agent must stop and ask (with `executor.largeChange`);
    * the implementer reports it as `<verification-report>[{"item","result","evidence"}]</verification-report>`.
    * Without `review` the branches go to the merger unreviewed; without `merge` they stay to the operator.
    */
@@ -81,6 +82,8 @@ export interface ExecutorConfig {
   parallelism?: number;
   /** Planner attempts per iteration; 3 by default. */
   maxPlannerFailures?: number;
+  /** Changed lines of a run above which the agent asks first and the run is flagged "large change"; 500 by default. */
+  largeChange?: number;
 }
 
 /** The serializable part of a stage that the daemon and the page see. */
@@ -142,6 +145,7 @@ const workflowSchema = z
         triage: z.string().optional(),
         parallelism: z.number().int().positive().optional(),
         maxPlannerFailures: z.number().int().positive().optional(),
+        largeChange: z.number().int().positive().optional(),
       })
       .optional(),
     plugins: z.array(plugin).optional(),

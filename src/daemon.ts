@@ -22,6 +22,8 @@ import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
 import { claudeUsage, limitedRunner, limitStops, resetMarginMs, type LimitSource, type LimitWindows } from "./limits.ts";
 import { preflight as runPreflight, takeLock } from "./preflight.ts";
+import type { HookJSONOutput } from "@anthropic-ai/claude-agent-sdk";
+import { autonomyBrief, defaultLargeChange, maxFixRuns, preToolUseDecision, riskFlags } from "./autonomy.ts";
 import { hasPlan, noPlanFlag, planText, verificationPlanOf, type ReportItem, type VerificationPlan } from "./verification.ts";
 import { OutOfScope, performTask, shortQuestion, type RunScope, type TaskOperation } from "./tasks.ts";
 
@@ -42,6 +44,8 @@ export interface TicketView {
   updatedAt: string;
   /** The daemon's sub-state (session, run, waiting, failed, question); `▶ session` and `⚙ run` exist yet. */
   substate?: string;
+  /** The risk flags of the ticket's last flagged run, until the operator dismisses them. */
+  flags?: string[];
 }
 
 export interface ProjectView extends Project {
@@ -162,6 +166,12 @@ interface ProjectState {
   questions: Map<string, Question & { since: string }>;
   /** The question and the operator's answer, by ticket id, for the brief of the ticket's next run. */
   answers: Map<string, string>;
+  /** The flags of each ticket's last flagged run, by ticket id, until the operator dismisses them. */
+  flagged: Map<string, { flags: string[]; since: string }>;
+  /** Tickets that took `maxFixRuns` fix runs: the executor leaves them to the operator. */
+  looping: Map<string, { fixRuns: number; since: string }>;
+  /** The implementer runs of a ticket when the operator dismissed its loop; fix runs count from there. */
+  loopBase: Map<string, number>;
 }
 
 /** An inbox item of a failure, before the daemon adds the ticket's title and blocking count. */
@@ -439,6 +449,8 @@ export async function startDaemon(options: {
   }
 
   function withSubstate(state: ProjectState, view: TicketView): TicketView {
+    const flags = state.flagged.get(view.id)?.flags;
+    if (flags !== undefined) view = { ...view, flags };
     if (hasActiveRun(state.project.name, view.id)) return { ...view, substate: "⚙ run" };
     if (activeSession(state.project.name, view.id) !== undefined) return { ...view, substate: "▶ session" };
     return view;
@@ -681,6 +693,7 @@ export async function startDaemon(options: {
           ticket.stage === executor.ready &&
           ticket.blockedBy.every((blocker) => closedIds.has(blocker)) &&
           !state.settled.has(ticket.id) &&
+          !state.looping.has(ticket.id) &&
           !hasActiveRun(state.project.name, ticket.id),
       )
       .map(({ id, title, labels }) => ({ id, title, labels, changeKey: state.cache.get(id)?.changeKey ?? "" }));
@@ -778,14 +791,19 @@ export async function startDaemon(options: {
     broadcast({ type: "session-changed", session: session.view.id });
   }
 
-  /** A Claude Code hook, bound to its session by session_id (the daemon launches claude with --session-id). */
-  function receiveHook(body: Record<string, unknown>): void {
+  /** A Claude Code hook, bound to its session by session_id (the daemon launches claude with --session-id); answers a `PreToolUse` with its decision. */
+  function receiveHook(body: Record<string, unknown>): HookJSONOutput {
     const session = sessions.get(String(body.session_id));
     if (session === undefined) throw new HttpError(404, `no session ${String(body.session_id)}`);
     const event = body.hook_event_name;
     if (!isHookEvent(event)) throw new HttpError(400, `unknown hook event ${String(event)}`);
     session.hooked = true;
     clearTimeout(session.quiet);
+    if (event === "PreToolUse") {
+      setWaiting(session, false);
+      const cwd = typeof body.cwd === "string" ? body.cwd : undefined;
+      return preToolUseDecision({ tool_name: String(body.tool_name), tool_input: body.tool_input, ...(cwd === undefined ? {} : { cwd }) }, session.cwd);
+    }
     if (event === "Stop") {
       if (typeof body.last_assistant_message === "string") session.view.lastMessage = body.last_assistant_message;
       setWaiting(session, true);
@@ -794,6 +812,7 @@ export async function startDaemon(options: {
     } else {
       setWaiting(session, false);
     }
+    return {};
   }
 
   /** The agent reported its failure; the PTY stays up for the operator to read, and its exit no longer changes the status. */
@@ -847,6 +866,10 @@ export async function startDaemon(options: {
       items.push({ ...withTicket({ id: `question:${project}:${ticket}`, kind: "question", ticket, reason: question.question, since }), question, parents: parentsOf(ticket) });
     }
     for (const failure of state.failures.values()) items.push(withTicket({ kind: "failure", ...failure }));
+    for (const [ticket, { fixRuns, since }] of state.looping) {
+      items.push(withTicket({ id: `loop:${project}:${ticket}`, kind: "loop", ticket, reason: `${fixRuns} fix runs; the executor leaves it to you`, since }));
+    }
+    for (const [ticket, { flags, since }] of state.flagged) items.push(withTicket({ id: `flag:${project}:${ticket}`, kind: "flag", ticket, reason: flags.join("; "), since }));
     for (const view of state.view.tickets) {
       const id = `follow-up:${project}:${view.id}`;
       if (view.followUpOf === undefined || view.state !== "open" || dismissed.has(id)) continue;
@@ -899,11 +922,18 @@ export async function startDaemon(options: {
     await refresh(state);
   }
 
-  /** The operator cleared a failure or a follow-up; a waiting session clears only when it gets input. */
-  function dismiss(id: string): void {
+  /** The operator cleared a failure, a flag, a loop (its ticket goes back to the executor) or a follow-up; a waiting session clears only when it gets input. */
+  async function dismiss(id: string): Promise<void> {
     const failed = [...projects.values()].find((state) => state.failures.has(id));
+    const [kind, project, ticket] = id.split(":");
+    const state = [...projects.values()].find((candidate) => candidate.project.name === project);
     if (failed !== undefined) failed.failures.delete(id);
-    else if (id.startsWith("follow-up:")) dismissed.add(id);
+    else if (kind === "flag" && ticket !== undefined && state?.flagged.delete(ticket) === true) await refresh(state);
+    else if (kind === "loop" && ticket !== undefined && state?.looping.has(ticket) === true) {
+      // The loop goes back to the executor; the next maxFixRuns fix runs count from here.
+      state.loopBase.set(ticket, (state.loopBase.get(ticket) ?? 0) + state.looping.get(ticket)!.fixRuns);
+      state.looping.delete(ticket);
+    } else if (id.startsWith("follow-up:")) dismissed.add(id);
     else throw new HttpError(404, `no item ${id} to dismiss`);
     broadcast({ type: "inbox-changed" });
   }
@@ -1040,7 +1070,8 @@ export async function startDaemon(options: {
       publish({ type: "agent-start", run, role: view.role, model: options.model, ...(note === undefined ? {} : { note }) });
       const answer = state.answers.get(view.ticket);
       state.answers.delete(view.ticket);
-      const brief = template.replaceAll("{{TICKET}}", view.ticket).replaceAll("{{VERIFICATION}}", planText(plan));
+      const largeChange = config.executor?.largeChange ?? defaultLargeChange;
+      const brief = template.replaceAll("{{TICKET}}", view.ticket).replaceAll("{{VERIFICATION}}", planText(plan)).replaceAll("{{AUTONOMY}}", autonomyBrief(largeChange));
       const prompt = answer === undefined ? brief : `${brief}\n\n${answer}`;
       const outcome = await agents.run({ cwd: env.path, prompt, ...options, mcpUrl: `${url}/api/runs/${run}/mcp`, ...(stopSignal === undefined ? {} : { signal: stopSignal }) });
       const { signal, question } = outcome;
@@ -1049,6 +1080,14 @@ export async function startDaemon(options: {
 
       const artifacts = await env.collect(outcome);
       publish({ type: "agent-commits", run, commits: artifacts.commits });
+      const implementerRuns = store.history(view.ticket).filter((entry) => entry.kind === "run" && entry.type === "implementer").length;
+      const fixRuns = implementerRuns - 1 - (state.loopBase.get(view.ticket) ?? 0);
+      const flags = riskFlags(artifacts.diff, { fixRun: implementerRuns > 1, largeChange });
+      for (const flag of flags) publish({ type: "flag", run, flag });
+      const since = new Date().toISOString();
+      if (flags.length > 0) state.flagged.set(view.ticket, { flags, since });
+      if (fixRuns >= maxFixRuns) state.looping.set(view.ticket, { fixRuns, since });
+      if (flags.length > 0 || fixRuns >= maxFixRuns) broadcast({ type: "inbox-changed" });
       if (signal === "NEEDS-HUMAN" || state.questions.has(view.ticket)) {
         const moved = await handToHuman(state, env.path, run, view.ticket, question);
         if (moved !== undefined) publish({ type: "flag", run, flag: `not moved to the human: ${moved}` });
@@ -1172,6 +1211,9 @@ export async function startDaemon(options: {
       failures: new Map(),
       questions: new Map(),
       answers: new Map(),
+      flagged: new Map(),
+      looping: new Map(),
+      loopBase: new Map(),
     };
     projects.set(project.path, state);
     await restoreSessions(state);
@@ -1331,7 +1373,7 @@ export async function startDaemon(options: {
     } else if (request.method === "GET" && path === "/api/inbox") {
       json(200, await inbox());
     } else if (request.method === "POST" && api === "api" && collection === "inbox" && name !== undefined && kind === "dismiss" && rest.length === 0) {
-      dismiss(name);
+      await dismiss(name);
       json(200, {});
     } else if (request.method === "POST" && api === "api" && collection === "inbox" && name !== undefined && kind === "answer" && rest.length === 0) {
       const body = await readBody(request);
@@ -1342,8 +1384,7 @@ export async function startDaemon(options: {
     } else if (request.method === "GET" && path === "/api/runs") {
       json(200, [...runs.values()]);
     } else if (request.method === "POST" && path === "/api/hooks") {
-      receiveHook(await readBody(request));
-      json(200, {});
+      json(200, receiveHook(await readBody(request)));
     } else if (request.method === "GET" && path === "/api/sessions") {
       json(200, [...sessions.values()].map((session) => session.view));
     } else if (request.method === "GET" && path === "/api/now") {
