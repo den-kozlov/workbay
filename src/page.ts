@@ -49,6 +49,8 @@ button:hover{border-color:var(--accent)}
 .now{display:flex;gap:6px;flex-wrap:wrap;align-items:center;min-height:28px;margin-bottom:8px;padding:4px 8px;background:var(--panel);border:1px solid var(--line);border-radius:6px}
 .now .label{font-size:12px;font-weight:600;color:var(--muted)}
 .now .none{font-size:12px;color:var(--muted)}
+.now .session{font:12px var(--mono);padding:1px 8px;border-radius:999px;border:1px solid var(--line);display:flex;gap:6px;align-items:center;color:inherit;text-decoration:none}
+.now .session.waiting{background:var(--wait);color:#fff;border-color:var(--wait);font-weight:600}
 .now .run{font:12px var(--mono);padding:1px 8px;border-radius:999px;border:1px solid var(--line);display:flex;gap:6px;align-items:center}
 .kids{margin-left:22px;border-left:1px dashed var(--line);padding-left:6px}
 </style>
@@ -70,6 +72,7 @@ const collapsed = new Set();
 let selected;
 let projects = [];
 let runs = [];
+let sessions = [];
 
 function el(tag, className, value) {
   const node = document.createElement(tag);
@@ -196,10 +199,22 @@ function renderProject(project) {
   return section;
 }
 
-/** The Now strip: every active run of every project. */
+/** The Now strip: every active session and run of every project; sessions waiting for input come first, lit. */
 function drawNow() {
   now.replaceChildren(el("span", "label", "Now"));
-  if (runs.length === 0) now.append(el("span", "none", "Nothing running"));
+  if (runs.length === 0 && sessions.length === 0) now.append(el("span", "none", "Nothing running"));
+  for (const session of sessions) {
+    const chip = el("a", "session" + (session.waiting ? " waiting" : ""));
+    chip.href = session.url;
+    chip.target = "_blank";
+    chip.dataset.project = session.project;
+    chip.dataset.ticket = session.ticket;
+    if (session.lastMessage) chip.title = session.lastMessage;
+    const dot = el("span", "dot");
+    dot.style.background = colorOf(session.project);
+    chip.append(dot, el("span", "", session.project + " #" + session.ticket + " · ▶ " + session.action + (session.waiting ? " · waiting" : "")));
+    now.append(chip);
+  }
   for (const run of runs) {
     const chip = el("span", "run");
     chip.dataset.project = run.project;
@@ -219,7 +234,7 @@ function draw() {
 }
 
 async function load() {
-  [projects, runs] = await Promise.all([fetch("/api/projects"), fetch("/api/runs")].map(async (response) => (await response).json()));
+  [projects, runs, sessions] = await Promise.all([fetch("/api/projects"), fetch("/api/runs"), fetch("/api/now")].map(async (response) => (await response).json()));
   draw();
 }
 

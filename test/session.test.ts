@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright";
 import { WebSocket } from "ws";
 import { startDaemon, type Daemon, type TicketView } from "../src/daemon.ts";
-import type { AgentAdapter, Pty, PtySpawn } from "../src/sessions.ts";
+import { launchSettings, projectSettings, type AgentAdapter, type Pty, type PtySpawn, type SessionView } from "../src/sessions.ts";
 import { makeHome, makeProject, ticket } from "./stand.ts";
 
 /** A PTY that echoes its input back as `echo:<input>` and exits when told to. */
@@ -69,7 +69,7 @@ const adapter = new FakeAdapter();
 
 before(async () => {
   const home = await makeHome();
-  repo = await makeProject("sigma", [ticket("1", "Triage me"), ticket("2", "Other")]);
+  repo = await makeProject("sigma", [ticket("1", "Triage me"), ticket("2", "Other"), ticket("3", "Hooked"), ticket("4", "Quiet")]);
   await writeFile(join(repo, ".workbay", "workflow.ts"), workflowSource);
   daemon = await startDaemon({ home, pollMs: 50, adapter });
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
@@ -201,4 +201,107 @@ test("a malformed tab message or socket path leaves the daemon running", async (
   await tab.seen("echo:ok");
   assert.deepEqual(pty.written, ["ok"]);
   tab.socket.close();
+});
+
+const hookUrl = () => `${daemon.url}/api/hooks`;
+
+function hook(sessionId: string, event: string, fields: Record<string, string> = {}) {
+  return fetch(hookUrl(), { method: "POST", body: JSON.stringify({ session_id: sessionId, hook_event_name: event, ...fields }) });
+}
+
+async function nowList(): Promise<SessionView[]> {
+  return (await (await fetch(`${daemon.url}/api/now`)).json()) as SessionView[];
+}
+
+test("the project's own hooks stay in the launch settings beside Workbay's", async () => {
+  const cwd = await makeProject("hooks", []);
+  await mkdir(join(cwd, ".claude"));
+  const own = { type: "command", command: "./lint.sh" };
+  await writeFile(join(cwd, ".claude", "settings.json"), JSON.stringify({ model: "opus", hooks: { Stop: [{ hooks: [own] }] } }));
+  await writeFile(join(cwd, ".claude", "settings.local.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [own] }] } }));
+
+  const settings = launchSettings(await projectSettings(cwd), "http://daemon/api/hooks");
+  const workbay = { hooks: [{ type: "http", url: "http://daemon/api/hooks" }] };
+  assert.equal(settings.model, "opus");
+  assert.deepEqual(settings.hooks?.Stop, [workbay, { hooks: [own] }]);
+  assert.deepEqual(settings.hooks?.PreToolUse, [{ matcher: "Bash", hooks: [own] }]);
+  for (const event of ["UserPromptSubmit", "StopFailure", "SessionStart", "SessionEnd"]) assert.deepEqual(settings.hooks?.[event], [workbay]);
+});
+
+test("Stop puts the session first in Now as waiting; UserPromptSubmit clears it; StopFailure fails it", async () => {
+  const session = (await (await startTriage("3")).json()) as SessionView;
+  const pty = adapter.ptys.at(-1)!;
+  assert.equal(pty.spawn.sessionId, session.id);
+  assert.deepEqual(pty.spawn.settings.hooks?.Stop, [{ hooks: [{ type: "http", url: hookUrl() }] }]);
+
+  assert.equal((await hook(session.id, "SessionStart")).status, 200);
+  assert.equal((await hook(session.id, "Stop", { last_assistant_message: "Which stage?" })).status, 200);
+  let now = await nowList();
+  assert.equal(now[0]?.id, session.id);
+  assert.equal(now[0]?.waiting, true);
+  assert.equal(now[0]?.lastMessage, "Which stage?");
+  assert.ok(now.length > 1 && now.slice(1).every((view) => !view.waiting && view.status === "running"));
+
+  await hook(session.id, "UserPromptSubmit");
+  now = await nowList();
+  assert.equal(now.find((view) => view.id === session.id)?.waiting, false);
+
+  assert.equal((await hook("no-such-session", "Stop")).status, 404);
+  assert.equal((await hook(session.id, "Bogus")).status, 400);
+
+  await hook(session.id, "StopFailure", { error: "rate_limit" });
+  const sessions = (await (await fetch(`${daemon.url}/api/sessions`)).json()) as SessionView[];
+  const failed = sessions.find((view) => view.id === session.id);
+  assert.equal(failed?.status, "failed");
+  assert.equal(failed?.error, "rate_limit");
+  assert.ok(!(await nowList()).some((view) => view.id === session.id));
+});
+
+test("without hooks, a quiet PTY counts as waiting until the operator types", async () => {
+  const quietAdapter = new FakeAdapter();
+  const quiet = await startDaemon({ home: await makeHome(), pollMs: 50, adapter: quietAdapter, quietMs: 30 });
+  try {
+    const project = await makeProject("quiet", [ticket("1", "Quiet")]);
+    await writeFile(join(project, ".workbay", "workflow.ts"), workflowSource);
+    await fetch(`${quiet.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: project }) });
+    const session = (await (await fetch(`${quiet.url}/api/projects/quiet/tickets/1/actions/triage`, { method: "POST" })).json()) as SessionView;
+    const view = async () => ((await (await fetch(`${quiet.url}/api/now`)).json()) as SessionView[])[0];
+    for (let tries = 0; tries < 100 && (await view())?.waiting !== true; tries++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal((await view())?.waiting, true);
+
+    const tab = new WebSocket(`${quiet.url.replace("http", "ws")}/api/sessions/${session.id}/pty`);
+    await new Promise((resolve) => tab.on("open", resolve));
+    tab.send(JSON.stringify({ type: "input", data: "go" }));
+    for (let tries = 0; tries < 100 && (await view())?.waiting !== false; tries++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal((await view())?.waiting, false);
+    tab.close();
+  } finally {
+    await quiet.close();
+  }
+});
+
+test("the Now strip lists active sessions, the waiting one first and lit; a click opens it", async () => {
+  const session = (await (await startTriage("4")).json()) as SessionView;
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.goto(daemon.url);
+    const chips = page.locator("#now .session");
+    await chips.first().waitFor();
+    await hook(session.id, "Stop", { last_assistant_message: "Ready?" });
+    const first = page.locator("#now .session").first();
+    await page.waitForFunction(() => document.querySelector("#now .session")?.classList.contains("waiting"));
+    assert.equal(await first.getAttribute("data-ticket"), "4");
+    assert.equal(await first.getAttribute("href"), session.url);
+    assert.equal(await page.locator("#now .session.waiting").count(), 1);
+
+    const [tab] = await Promise.all([page.context().waitForEvent("page"), first.click()]);
+    await tab.waitForLoadState();
+    assert.equal(await tab.title(), "sigma · #4 · triage · running");
+
+    await hook(session.id, "UserPromptSubmit");
+    await page.waitForFunction(() => document.querySelectorAll("#now .session.waiting").length === 0);
+  } finally {
+    await browser.close();
+  }
 });

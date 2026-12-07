@@ -13,7 +13,7 @@ import type { StageView } from "./workflow.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
-import { claudeAgentAdapter, titleOf, type AgentAdapter, type Pty, type SessionView } from "./sessions.ts";
+import { claudeAgentAdapter, hookEvents, launchSettings, projectSettings, titleOf, type AgentAdapter, type HookEvent, type Pty, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
 import { OutOfScope, performTask, type RunScope, type TaskOperation } from "./tasks.ts";
 
@@ -150,6 +150,19 @@ interface Session {
   output: string;
   tabs: Set<WebSocket>;
   store: RunStore;
+  /** A hook came in: the PTY heuristic for waiting stands down. */
+  hooked: boolean;
+  /** Fires when the PTY falls quiet, the fallback for a session whose hooks never come. */
+  quiet?: NodeJS.Timeout;
+}
+
+function isHookEvent(name: unknown): name is HookEvent {
+  return hookEvents.some((event) => event === name);
+}
+
+/** Running sessions, the ones waiting for the operator first. */
+function nowOrder(sessions: SessionView[]): SessionView[] {
+  return sessions.filter((view) => view.status === "running").sort((a, b) => Number(b.waiting) - Number(a.waiting));
 }
 
 const sessionSocketPath = /^\/api\/sessions\/([^/]+)\/pty$/;
@@ -181,8 +194,10 @@ export async function startDaemon(options: {
   runner?: AgentRunner;
   sandbox?: SandboxProvider;
   adapter?: AgentAdapter;
+  /** How long a session's PTY stays quiet before it counts as waiting, when no hook ever came. */
+  quietMs?: number;
 }): Promise<Daemon> {
-  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100, runner = claudeAgentRunner, adapter = claudeAgentAdapter } = options;
+  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100, runner = claudeAgentRunner, adapter = claudeAgentAdapter, quietMs = 10_000 } = options;
   const sandbox = options.sandbox ?? worktreeProvider(join(home, "worktrees"));
   const running = await runningDaemon(home);
   if (running !== undefined) throw new DaemonAlreadyRunning(running);
@@ -335,6 +350,7 @@ export async function startDaemon(options: {
       ticket,
       action: action.id,
       status: "running",
+      waiting: false,
       startedAt: new Date().toISOString(),
       url: `/sessions/${id}`,
       title: "",
@@ -345,23 +361,32 @@ export async function startDaemon(options: {
     const log = join(logDir, `${id}.log`);
     const store = (state.store ??= new RunStore(state.project.path));
     store.startSession({ ...view, log });
+    const cwd = action.cwd === undefined ? state.project.path : join(state.project.path, action.cwd);
     const pty = adapter.spawn({
-      cwd: action.cwd === undefined ? state.project.path : join(state.project.path, action.cwd),
+      cwd,
+      sessionId: id,
+      settings: launchSettings(await projectSettings(cwd), `${url}/api/hooks`),
       ...(action.model === undefined ? {} : { model: action.model }),
       ...withPrompt(action.prompt ?? action.command, ticket),
       env: { WORKBAY_HOME: home, WORKBAY_PROJECT: project, WORKBAY_TICKET: ticket },
     });
-    const session: Session = { view, pty, output: "", tabs: new Set(), store };
+    const session: Session = { view, pty, output: "", tabs: new Set(), store, hooked: false };
     sessions.set(id, session);
     // Writes are chained so the log keeps the PTY's order.
     let logged = Promise.resolve();
     pty.onData((data) => {
       session.output += data;
+      if (!session.hooked) {
+        clearTimeout(session.quiet);
+        session.quiet = setTimeout(() => setWaiting(session, true), quietMs);
+      }
       logged = logged.then(() => appendFile(log, data));
       for (const tab of session.tabs) tab.send(JSON.stringify({ type: "data", data }));
     });
     pty.onExit((code) => {
-      view.status = code === 0 ? "exited" : "failed";
+      clearTimeout(session.quiet);
+      view.waiting = false;
+      if (view.status === "running") view.status = code === 0 ? "exited" : "failed";
       view.title = titleOf(view);
       // On close the daemon records the end itself, before its stores close.
       if (!closed) store.update(id, { status: view.status, ended_at: new Date().toISOString() });
@@ -376,6 +401,37 @@ export async function startDaemon(options: {
     return template === undefined ? {} : { prompt: template.replaceAll("{{TICKET}}", ticket) };
   }
 
+  function setWaiting(session: Session, waiting: boolean): void {
+    if (session.view.waiting === waiting) return;
+    session.view.waiting = waiting;
+    broadcast({ type: "session-changed", session: session.view.id });
+  }
+
+  /** A Claude Code hook, bound to its session by session_id (the daemon launches claude with --session-id). */
+  function receiveHook(body: Record<string, unknown>): void {
+    const session = sessions.get(String(body.session_id));
+    if (session === undefined) throw new HttpError(404, `no session ${String(body.session_id)}`);
+    const event = body.hook_event_name;
+    if (!isHookEvent(event)) throw new HttpError(400, `unknown hook event ${String(event)}`);
+    session.hooked = true;
+    clearTimeout(session.quiet);
+    const { view } = session;
+    if (event === "Stop") {
+      if (typeof body.last_assistant_message === "string") view.lastMessage = body.last_assistant_message;
+      setWaiting(session, true);
+    } else if (event === "StopFailure") {
+      view.status = "failed";
+      view.error = [body.error, body.error_details, body.message].find((text) => typeof text === "string") ?? "the agent failed";
+      view.waiting = false;
+      view.title = titleOf(view);
+      session.store.update(view.id, { status: "failed", error: view.error });
+      for (const tab of session.tabs) tab.send(JSON.stringify({ type: "status", status: view.status, title: view.title }));
+      broadcast({ type: "session-changed", session: view.id });
+    } else {
+      setWaiting(session, false);
+    }
+  }
+
   /** A browser tab on the session: it gets the screen so far, then the live output; closing it leaves the PTY running. */
   function attachTab(session: Session, tab: WebSocket): void {
     tab.send(JSON.stringify({ type: "data", data: session.output }));
@@ -384,7 +440,11 @@ export async function startDaemon(options: {
     tab.on("message", (data) => {
       const message = tabMessage(String(data));
       if (message === undefined || session.view.status !== "running") return;
-      if (message.type === "input" && typeof message.data === "string") session.pty.write(message.data);
+      if (message.type === "input" && typeof message.data === "string") {
+        // Without hooks, typing is the only sign the operator answered.
+        if (!session.hooked) setWaiting(session, false);
+        session.pty.write(message.data);
+      }
       if (message.type === "resize" && typeof message.cols === "number" && typeof message.rows === "number") session.pty.resize(message.cols, message.rows);
     });
   }
@@ -587,8 +647,13 @@ export async function startDaemon(options: {
       await serveMcp(request, response, (operation) => perform(state, operation, scope));
     } else if (request.method === "GET" && path === "/api/runs") {
       json(200, [...runs.values()]);
+    } else if (request.method === "POST" && path === "/api/hooks") {
+      receiveHook(await readBody(request));
+      json(200, {});
     } else if (request.method === "GET" && path === "/api/sessions") {
       json(200, [...sessions.values()].map((session) => session.view));
+    } else if (request.method === "GET" && path === "/api/now") {
+      json(200, nowOrder([...sessions.values()].map((session) => session.view)));
     } else if (request.method === "GET" && api === "sessions" && collection !== undefined && name === undefined) {
       const session = sessions.get(collection);
       if (session === undefined) return json(404, { error: `no session ${collection}` });
@@ -646,7 +711,8 @@ export async function startDaemon(options: {
       closed = true;
       clearInterval(timer);
       await Promise.all(runsDone);
-      for (const { view, pty, store } of sessions.values()) {
+      for (const { view, pty, store, quiet } of sessions.values()) {
+        clearTimeout(quiet);
         if (view.status !== "running") continue;
         pty.kill();
         store.update(view.id, { status: "failed", ended_at: new Date().toISOString(), error: "the daemon stopped" });
