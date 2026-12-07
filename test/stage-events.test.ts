@@ -72,7 +72,6 @@ before(async () => {
 });
 after(() => daemon.close());
 
-
 async function calls(): Promise<{ key: string; ticket: string; type: string }[]> {
   const text = await readFile(join(repo, ".workbay", "calls.log"), "utf8").catch(() => "");
   return text.split("\n").filter(Boolean).map((line) => JSON.parse(line));

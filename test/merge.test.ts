@@ -71,7 +71,6 @@ class ScriptedRunner implements AgentRunner {
 const daemons: Daemon[] = [];
 after(() => Promise.all(daemons.map((daemon) => daemon.close())));
 
-
 test("implement → review → merge → close: the orchestrator closes merged tickets, a blocked branch stays", async () => {
   const home = await makeHome();
   const repo = await makeProject("omega", []);

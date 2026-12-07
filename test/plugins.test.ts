@@ -97,7 +97,6 @@ async function stand(tickets: TicketInput[], options: { limits?: LimitSource; li
   return { repo, daemon, runner, events };
 }
 
-
 test("the model comes from the role, the ticket's label, a fixture plugin and jev", async () => {
   const { runner, events } = await stand([
     ticket("1", "A hard one", ["ready"]),

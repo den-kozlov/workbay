@@ -91,7 +91,6 @@ async function stand(tickets: TicketInput[], runner: AgentRunner, executor = `{ 
   return { repo, daemon, idles };
 }
 
-
 const blocked = (id: string, title: string, by: string): TicketInput => ({ ...ticket(id, title, ["ready"]), blockedBy: [by] });
 
 test("the planner gets only unblocked ready tickets and implementers run its plan", async () => {

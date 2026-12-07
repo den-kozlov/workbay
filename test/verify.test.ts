@@ -77,7 +77,6 @@ class ScriptedRunner implements AgentRunner {
 const daemons: Daemon[] = [];
 after(() => Promise.all(daemons.map((daemon) => daemon.close())));
 
-
 test("gates block a failing branch before merge, in their own slot; the plan, the flag and the report reach the panel", async () => {
   const marks = await mkdtemp(join(tmpdir(), "workbay-marks-"));
   const home = await makeHome();

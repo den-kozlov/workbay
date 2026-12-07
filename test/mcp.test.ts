@@ -9,12 +9,11 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { WebSocket } from "ws";
 import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
 import type { InboxSection } from "../src/inbox.ts";
 import type { Ticket } from "../src/source.ts";
-import { makeHome } from "./stand.ts";
+import { makeHome, runTo } from "./stand.ts";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -142,27 +141,6 @@ async function addProject(name: string): Promise<void> {
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
 }
 
-async function runTo(ticket: string): Promise<void> {
-  const socket = new WebSocket(`${daemon.url.replace("http", "ws")}/api/events`);
-  try {
-    const ends = new Map<string, () => void>();
-    const ended = new Set<string>();
-    socket.on("message", (data) => {
-      const message = JSON.parse(String(data));
-      if (message.type !== "run-event" || message.event.type !== "run-end") return;
-      ended.add(message.event.run);
-      ends.get(message.event.run)?.();
-    });
-    await new Promise((resolve) => socket.on("open", resolve));
-    const response = await fetch(`${daemon.url}/api/projects/lambda/runs`, { method: "POST", body: JSON.stringify({ ticket }) });
-    assert.equal(response.status, 202);
-    const { id } = (await response.json()) as { id: string };
-    if (!ended.has(id)) await new Promise<void>((resolve) => ends.set(id, resolve));
-  } finally {
-    socket.close();
-  }
-}
-
 before(async () => {
   home = await makeHome();
   daemon = await startDaemon({ home, pollMs: 50, runner });
@@ -176,8 +154,8 @@ test("the CLI and the MCP server give the same tracker result, and both reject w
   const byCli = await createTicket("Ticket");
   const byMcp = await createTicket("Ticket");
   runner.roadOf.set(byCli, "cli").set(byMcp, "mcp");
-  await runTo(byCli);
-  await runTo(byMcp);
+  await runTo(daemon.url, "lambda", byCli);
+  await runTo(daemon.url, "lambda", byMcp);
 
   const result = async (id: string) => {
     const ticket = await view(id);
@@ -229,7 +207,7 @@ test("a run's header cannot write to another project's ticket with the same id",
     });
     status = response.status;
   });
-  await runTo(ticket);
+  await runTo(daemon.url, "lambda", ticket);
   assert.equal(status, 403);
   assert.deepEqual((await view(twin, "kappa")).comments, []);
 });

@@ -65,7 +65,6 @@ class ScriptedRunner implements AgentRunner {
 const daemons: Daemon[] = [];
 after(() => Promise.all(daemons.map((daemon) => daemon.close())));
 
-
 async function repoWith(ids: string[]): Promise<string> {
   const repo = await makeProject("omega", []);
   await writeFile(join(repo, ".workbay", "workflow.ts"), workflowSource(ids));

@@ -79,7 +79,6 @@ async function itemsOf(project: string): Promise<string[]> {
   return (section?.items ?? []).map((item) => `${item.kind} #${item.ticket}`);
 }
 
-
 async function startChat(project: string, id: string): Promise<string> {
   const response = await fetch(`${daemon.url}/api/projects/${project}/tickets/${id}/actions/chat`, { method: "POST" });
   return ((await response.json()) as { id: string }).id;
