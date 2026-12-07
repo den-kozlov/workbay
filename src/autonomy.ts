@@ -47,10 +47,8 @@ function commandOutside(command: string, cwd: string, root: string): string | un
     if (name === undefined) continue;
     const paths = args.filter((arg) => !arg.startsWith("-"));
     if (name === "cd" && paths[0] !== undefined && !inside(resolvePath(paths[0], cwd), root)) return denied(paths[0], "cd to");
-    if (name === "git") {
-      const dir = args[args.indexOf("-C") + 1];
-      if (args.includes("-C") && dir !== undefined && !inside(resolvePath(dir, cwd), root)) return denied(dir, "git -C");
-    }
+    const dir = name === "git" && args.includes("-C") ? args[args.indexOf("-C") + 1] : undefined;
+    if (dir !== undefined && !inside(resolvePath(dir, cwd), root)) return denied(dir, "git -C");
     if (writingCommands.has(name)) {
       const outside = paths.find((path) => !writable(resolvePath(path, cwd), root));
       if (outside !== undefined) return denied(outside, name);

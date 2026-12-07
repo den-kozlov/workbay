@@ -922,7 +922,7 @@ export async function startDaemon(options: {
     await refresh(state);
   }
 
-  /** The operator cleared a failure or a follow-up; a waiting session clears only when it gets input. */
+  /** The operator cleared a failure, a flag, a loop (its ticket goes back to the executor) or a follow-up; a waiting session clears only when it gets input. */
   async function dismiss(id: string): Promise<void> {
     const failed = [...projects.values()].find((state) => state.failures.has(id));
     const [kind, project, ticket] = id.split(":");
@@ -1084,8 +1084,9 @@ export async function startDaemon(options: {
       const fixRuns = implementerRuns - 1 - (state.loopBase.get(view.ticket) ?? 0);
       const flags = riskFlags(artifacts.diff, { fixRun: implementerRuns > 1, largeChange });
       for (const flag of flags) publish({ type: "flag", run, flag });
-      if (flags.length > 0) state.flagged.set(view.ticket, { flags, since: new Date().toISOString() });
-      if (fixRuns >= maxFixRuns) state.looping.set(view.ticket, { fixRuns, since: new Date().toISOString() });
+      const since = new Date().toISOString();
+      if (flags.length > 0) state.flagged.set(view.ticket, { flags, since });
+      if (fixRuns >= maxFixRuns) state.looping.set(view.ticket, { fixRuns, since });
       if (flags.length > 0 || fixRuns >= maxFixRuns) broadcast({ type: "inbox-changed" });
       if (signal === "NEEDS-HUMAN" || state.questions.has(view.ticket)) {
         const moved = await handToHuman(state, env.path, run, view.ticket, question);
