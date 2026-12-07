@@ -8,7 +8,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { claudeAgentRunner, type AgentRunner, type Signal } from "./agent-runner.ts";
 import { isXtermAsset, page, sessionPage, xtermAsset } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
-import type { TicketSummary } from "./source.ts";
+import type { Comment, TicketSummary } from "./source.ts";
 import type { StageView } from "./workflow.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
@@ -44,6 +44,24 @@ export interface ProjectView extends Project {
   error?: string;
   /** Set while a saved workflow.ts fails to load; the project runs on its last good version. */
   configError?: string;
+}
+
+/** A ticket the context panel links to: the parent chain, the blockers, the blocked tickets. */
+export interface TicketLink {
+  id: string;
+  title: string;
+  stage?: string;
+}
+
+/** What a session's context panel shows: its ticket in full, the relations and the stage's actions. */
+export interface SessionContext {
+  session: SessionView;
+  ticket: TicketView & { body: string; comments: Comment[] };
+  /** From the root (a PRD or a wayfinder map) down to the direct parent. */
+  parents: TicketLink[];
+  blockedBy: TicketLink[];
+  blocking: TicketLink[];
+  actions: StageView["actions"];
 }
 
 export interface DaemonInfo {
@@ -276,12 +294,15 @@ export async function startDaemon(options: {
   async function poll(state: ProjectState): Promise<void> {
     const { worker } = state;
     let next: ProjectView;
+    let changed = false;
     try {
       // Closed tickets too: the tree shows them on "Show closed" and needs them to tell a closed blocker from an open one.
       const summaries = await worker.listTickets();
       const views = await Promise.all(summaries.map((summary) => ticketView(state, worker, summary)));
       // A reload swapped the worker while this poll ran; the new worker's poll has the answer.
       if (state.worker !== worker) return;
+      // A new comment changes the changeKey but not the tree, and the session panels show it.
+      changed = summaries.some((summary) => state.cache.get(summary.id)?.changeKey !== summary.changeKey);
       state.cache = new Map(summaries.map((summary, at) => [summary.id, { changeKey: summary.changeKey, view: views[at]! }]));
       state.polled = true;
       next = { ...state.project, tickets: views.map((view) => withSubstate(state, view)), stages: state.stages };
@@ -290,7 +311,7 @@ export async function startDaemon(options: {
       next = { ...state.project, tickets: state.view.tickets, stages: state.stages, error: (error as Error).message };
     }
     if (state.configError !== undefined) next.configError = state.configError;
-    if (JSON.stringify(next) !== JSON.stringify(state.view)) {
+    if (changed || JSON.stringify(next) !== JSON.stringify(state.view)) {
       state.view = next;
       broadcast({ type: "tickets-changed", project: state.project.name });
     }
@@ -308,6 +329,33 @@ export async function startDaemon(options: {
     if (hasActiveRun(state.project.name, view.id)) return { ...view, substate: "⚙ run" };
     if (activeSession(state.project.name, view.id) !== undefined) return { ...view, substate: "▶ session" };
     return view;
+  }
+
+  async function sessionContext(session: Session): Promise<SessionContext> {
+    const state = projectNamed(session.view.project);
+    const byId = new Map(state.view.tickets.map((view) => [view.id, view]));
+    const view = byId.get(session.view.ticket);
+    if (view === undefined) throw new HttpError(404, `no ticket ${session.view.ticket} in ${session.view.project}`);
+    const { body, comments } = await state.worker.viewTicket(view.id);
+    const linkOf = (id: string): TicketLink => {
+      const linked = byId.get(id);
+      return linked === undefined ? { id, title: "" } : { id, title: linked.title, stage: linked.stage };
+    };
+    const parents: TicketLink[] = [];
+    // Up to the root, which is a PRD or a wayfinder map; a cycle in the tracker stops the walk.
+    let parent = view.parent;
+    while (parent !== undefined && !parents.some((link) => link.id === parent)) {
+      parents.unshift(linkOf(parent));
+      parent = byId.get(parent)?.parent;
+    }
+    return {
+      session: session.view,
+      ticket: { ...view, body, comments },
+      parents,
+      blockedBy: view.blockedBy.map(linkOf),
+      blocking: view.blocking.map(linkOf),
+      actions: state.stages[view.stage]?.actions ?? [],
+    };
   }
 
   function projectNamed(name: string): ProjectState {
@@ -765,6 +813,10 @@ export async function startDaemon(options: {
       json(200, [...sessions.values()].map((session) => session.view));
     } else if (request.method === "GET" && path === "/api/now") {
       json(200, nowOrder([...sessions.values()].map((session) => session.view)));
+    } else if (request.method === "GET" && api === "api" && collection === "sessions" && name !== undefined && kind === "context" && rest.length === 0) {
+      const session = sessions.get(name);
+      if (session === undefined) return json(404, { error: `no session ${name}` });
+      json(200, await sessionContext(session));
     } else if (request.method === "GET" && api === "sessions" && collection !== undefined && name === undefined) {
       const session = sessions.get(collection);
       if (session === undefined) return json(404, { error: `no session ${collection}` });
