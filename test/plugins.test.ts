@@ -77,13 +77,14 @@ async function stand(tickets: TicketInput[], options: { limits?: LimitSource; li
     await exec("git", args, { cwd: repo });
   }
   const runner = new ScriptedRunner();
-  const daemon = await startDaemon({ home, pollMs: 50, idleMs: 20, runner, limits: async () => undefined, ...options });
+  const daemon = await startDaemon({ home, pollMs: 50, idleMs: 20, runner, limits: async () => undefined, preflight: async () => [], ...options });
   daemons.push(daemon);
   const events: { type: string; event?: unknown }[] = [];
   const socket = new WebSocket(`${daemon.url.replace("http", "ws")}/api/events`);
   socket.on("message", (data) => events.push(JSON.parse(String(data)) as { type: string }));
   await new Promise((resolve) => socket.on("open", resolve));
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
+  await fetch(`${daemon.url}/api/projects/omega/executor/start`, { method: "POST" });
   return { repo, daemon, runner, events };
 }
 

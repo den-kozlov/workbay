@@ -201,3 +201,28 @@ export default defineWorkflow({
   assert.match(String(await meter.getAttribute("class")), /\bwarn\b/);
   assert.equal(await page.locator('#header .badge.ok[data-plugin="gauge"]').textContent(), "pilot on");
 });
+
+test("the project bar starts and stops the executor; a failed preflight shows why", async () => {
+  const path = await stand.makeProject("exec", [ticket("1", "One")]);
+  await writeFile(
+    join(path, ".workbay", "workflow.ts"),
+    `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({
+  source: memory(() => []),
+  stateOf: () => "ready",
+  executor: { ready: "ready" },
+});
+`,
+  );
+  await stand.addProject(path);
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="exec"]');
+  assert.equal(await section.locator(".executor-status").textContent(), "executor: stopped");
+  assert.ok(await section.locator(".executor-soft").isDisabled());
+  assert.ok(await section.locator(".executor-hard").isDisabled());
+  await section.locator(".executor-start").click();
+  await section.locator(".preflight li", { hasText: "not a git repository" }).waitFor({ timeout: 3000 });
+  assert.equal(await section.locator(".executor-status").textContent(), "executor: stopped");
+  await page.close();
+});

@@ -60,6 +60,7 @@ button:hover{border-color:var(--accent)}
 .meter.warn .fill{background:var(--warn)}.meter.stop .fill{background:var(--bad)}
 .badge{padding:0 7px;border-radius:999px;border:1px solid var(--line)}
 .badge.ok{color:var(--ok);border-color:var(--ok)}.badge.warn{color:var(--warn);border-color:var(--warn)}.badge.error{color:var(--bad);border-color:var(--bad)}
+.executor{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0}.executor ul{flex-basis:100%;margin:2px 0}
 .kids{margin-left:22px;border-left:1px dashed var(--line);padding-left:6px}
 </style>
 </head>
@@ -202,12 +203,38 @@ function renderProject(project) {
   dot.style.background = colorOf(project.name);
   const openCount = project.tickets.filter((ticket) => ticket.state === "open").length;
   heading.append(dot, el("span", "name", project.name), el("span", "count", openCount + " open"));
-  section.append(heading);
+  section.append(heading, executorBar(project));
   if (project.configError) section.append(el("p", "error config-error", "Config broken, running last good version: " + project.configError));
   if (project.error) section.append(el("p", "error", project.error));
   // A ticket whose parent the tracker did not list is a root, so nothing drops out of the tree.
   for (const ticket of project.tickets) if (!byId.has(ticket.parent)) section.append(nodeOf(ticket));
   return section;
+}
+
+/** The executor's state with its start, soft stop and hard stop; a failed preflight lists its problems. */
+function executorBar(project) {
+  const executor = project.executor ?? { status: "stopped" };
+  const bar = el("div", "executor");
+  bar.append(el("span", "badge executor-status", "executor: " + executor.status));
+  const call = (path, body) => async () => {
+    await fetch("/api/projects/" + encodeURIComponent(project.name) + "/executor/" + path, { method: "POST", body: JSON.stringify(body) });
+    load();
+  };
+  const button = (label, className, onClick, disabled) => {
+    const node = el("button", className, label);
+    node.disabled = disabled;
+    node.addEventListener("click", onClick);
+    bar.append(node);
+  };
+  button("Start", "executor-start", call("start", {}), executor.status !== "stopped");
+  button("Soft stop", "executor-soft", call("stop", { mode: "soft" }), executor.status !== "running");
+  button("Hard stop", "executor-hard", call("stop", { mode: "hard" }), executor.status === "stopped");
+  if (executor.problems && executor.problems.length > 0) {
+    const list = el("ul", "error preflight");
+    for (const problem of executor.problems) list.append(el("li", "", problem));
+    bar.append(el("span", "error", "Preflight failed:"), list);
+  }
+  return bar;
 }
 
 /** The Now strip: every active session and run of every project; sessions waiting for input come first, lit. */
