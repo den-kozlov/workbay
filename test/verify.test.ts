@@ -43,7 +43,7 @@ export default defineWorkflow({
 
 class ScriptedRunner implements AgentRunner {
   prompts = new Map<string, string>();
-  /** Whether a gate was running while the implementer of ticket 2 started. */
+  /** Whether a gate was running while an implementer run of ticket 2 started (later ones are fix runs). */
   gateRunningAtStartOf2 = false;
   merged: string[] = [];
   /** The runs the daemon shows while each implementer runs. */
@@ -57,7 +57,7 @@ class ScriptedRunner implements AgentRunner {
       const [ticket = "", plan = ""] = run.prompt.split("|");
       this.prompts.set(ticket, plan);
       this.runsSeen.set(ticket, (await (await fetch(`${this.daemonUrl}/api/runs`)).json()) as RunView[]);
-      if (ticket === "2") this.gateRunningAtStartOf2 = existsSync(join(this.marks, "start-workbay-ticket-1")) && !existsSync(join(this.marks, "end"));
+      if (ticket === "2") this.gateRunningAtStartOf2 ||= existsSync(join(this.marks, "start-workbay-ticket-1")) && !existsSync(join(this.marks, "end"));
       await writeFile(join(run.cwd, ticket === "2" ? "fail.txt" : "t1.txt"), ticket);
       await git(run.cwd, "add", ".");
       await git(run.cwd, "commit", "-q", "-m", `feat: ticket ${ticket}`);
