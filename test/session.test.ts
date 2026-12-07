@@ -184,3 +184,21 @@ test("the session tab runs a terminal over the socket and titles itself", async 
     await browser.close();
   }
 });
+
+test("a malformed tab message or socket path leaves the daemon running", async () => {
+  const sessions = (await (await fetch(`${daemon.url}/api/sessions`)).json()) as { id: string; ticket: string; status: string }[];
+  const session = sessions.find((candidate) => candidate.status === "running")!;
+  const pty = adapter.ptys.find((candidate) => candidate.spawn.env.WORKBAY_TICKET === session.ticket && candidate.written.length === 0)!;
+
+  const bad = new WebSocket(`${daemon.url.replace("http", "ws")}/api/sessions/%E0/pty`);
+  await new Promise((resolve) => bad.on("error", resolve));
+
+  const tab = terminal(session.id);
+  await tab.opened;
+  tab.socket.send("not json");
+  tab.socket.send("null");
+  tab.socket.send(JSON.stringify({ type: "input", data: "ok" }));
+  await tab.seen("echo:ok");
+  assert.deepEqual(pty.written, ["ok"]);
+  tab.socket.close();
+});

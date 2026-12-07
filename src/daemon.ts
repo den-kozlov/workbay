@@ -152,6 +152,19 @@ interface Session {
 
 const sessionSocketPath = /^\/api\/sessions\/([^/]+)\/pty$/;
 
+type TabMessage = { type?: unknown; data?: unknown; cols?: unknown; rows?: unknown };
+
+/** A message from a session's tab, or undefined when it is not a JSON object. */
+function tabMessage(text: string): TabMessage | undefined {
+  let message: unknown;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  return typeof message === "object" && message !== null ? (message as TabMessage) : undefined;
+}
+
 function statusOf(signal: Signal | undefined): RunStatus {
   if (signal === "COMPLETE") return "complete";
   if (signal === "NEEDS-HUMAN") return "needs-human";
@@ -185,10 +198,11 @@ export async function startDaemon(options: {
   const sockets = new WebSocketServer({ noServer: true });
   const terminals = new WebSocketServer({ noServer: true });
   server.on("upgrade", (request, socket, head) => {
-    const session = sessions.get(decodeURIComponent(sessionSocketPath.exec(request.url ?? "")?.[1] ?? ""));
-    if (request.url === "/api/events") sockets.handleUpgrade(request, socket, head, (client) => sockets.emit("connection", client));
-    else if (session !== undefined) terminals.handleUpgrade(request, socket, head, (tab) => attachTab(session, tab));
-    else socket.destroy();
+    if (request.url === "/api/events") return sockets.handleUpgrade(request, socket, head, (client) => sockets.emit("connection", client));
+    // Session ids are UUIDs, so the path needs no decoding, which would throw on a malformed escape.
+    const session = sessions.get(sessionSocketPath.exec(request.url ?? "")?.[1] ?? "");
+    if (session === undefined) return socket.destroy();
+    terminals.handleUpgrade(request, socket, head, (tab) => attachTab(session, tab));
   });
 
   function broadcast(event: object): void {
@@ -362,8 +376,8 @@ export async function startDaemon(options: {
     session.tabs.add(tab);
     tab.on("close", () => session.tabs.delete(tab));
     tab.on("message", (data) => {
-      const message = JSON.parse(String(data)) as { type: string; data?: unknown; cols?: unknown; rows?: unknown };
-      if (session.view.status !== "running") return;
+      const message = tabMessage(String(data));
+      if (message === undefined || session.view.status !== "running") return;
       if (message.type === "input" && typeof message.data === "string") session.pty.write(message.data);
       if (message.type === "resize" && typeof message.cols === "number" && typeof message.rows === "number") session.pty.resize(message.cols, message.rows);
     });
