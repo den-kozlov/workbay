@@ -974,17 +974,23 @@ export async function startDaemon(options: {
     return [...projects.values()].find((state) => state.store?.failures().some((failed) => `failure:${failed.id}` === id) === true);
   }
 
+  /** The project and ticket of a `merge failed` item whose branch still awaits merge. */
+  function awaitingMergeOf(id: string): { state: ProjectState; ticket: string } | undefined {
+    const [, project, ticket] = /^failure:merge:([^:]+):(.+)$/.exec(id) ?? [];
+    const state = [...projects.values()].find((candidate) => candidate.project.name === project);
+    if (state === undefined || ticket === undefined) return undefined;
+    return existingStore(state)?.awaitingMerge().some((branch) => branch.ticket === ticket) === true ? { state, ticket } : undefined;
+  }
+
   /** The operator cleared a failure, a flag, a loop (its ticket goes back to the executor) or a follow-up; a waiting session clears only when it gets input. */
   async function dismiss(id: string): Promise<void> {
     const [kind, project, ticket] = id.split(":");
     const state = [...projects.values()].find((candidate) => candidate.project.name === project);
-    const [, mergeProject, mergeTicket] = /^failure:merge:([^:]+):(.+)$/.exec(id) ?? [];
-    const mergeState = [...projects.values()].find((candidate) => candidate.project.name === mergeProject);
+    const mergeFailure = awaitingMergeOf(id);
     const failed = kind === "failure" ? projectOfFailure(id) : undefined;
-    if (mergeState !== undefined && mergeTicket !== undefined && existingStore(mergeState)?.awaitingMerge().some(({ ticket }) => ticket === mergeTicket) === true) {
-      // The branch still awaits merge; the merger tries it again from the next iteration.
-      storeOf(mergeState).retryMerge(mergeTicket);
-    } else if (failed !== undefined) storeOf(failed).dismiss(id, new Date().toISOString());
+    // The branch still awaits merge; the merger tries it again from the next iteration.
+    if (mergeFailure !== undefined) storeOf(mergeFailure.state).retryMerge(mergeFailure.ticket);
+    else if (failed !== undefined) storeOf(failed).dismiss(id, new Date().toISOString());
     else if (kind === "flag" && ticket !== undefined && state?.flagged.delete(ticket) === true) {
       storeOf(state).unflag(ticket);
       await refresh(state);
@@ -1082,10 +1088,13 @@ export async function startDaemon(options: {
       else store.merged(branch.ticket);
     }
     const pending: AwaitingMerge[] = [];
-    for (const branch of present) {
-      if (branch.failedMerges < maxFailedMerges && !(await merged(branch.branch))) pending.push(branch);
+    // Without a merge prompt no branch goes to the merger; a branch merged by hand still finishes below.
+    if (template !== undefined) {
+      for (const branch of present) {
+        if (branch.failedMerges < maxFailedMerges && !(await merged(branch.branch))) pending.push(branch);
+      }
     }
-    if (pending.length > 0 && template !== undefined) {
+    if (pending.length > 0) {
       if (role === undefined) throw new Error("workflow.roles.merger is not set");
       broadcast({ type: "executor", project: state.project.name, event: "merge", tickets: pending.map(({ ticket }) => ticket) });
       await runner.run({
@@ -1100,7 +1109,7 @@ export async function startDaemon(options: {
     const done: AwaitingMerge[] = [];
     for (const branch of present) {
       if (await merged(branch.branch)) done.push(branch);
-      else if (pending.includes(branch) && template !== undefined && state.stop !== "hard") {
+      else if (pending.includes(branch) && state.stop !== "hard") {
         store.mergeFailed(branch.ticket, new Date().toISOString());
         if (branch.failedMerges + 1 >= maxFailedMerges) broadcast({ type: "inbox-changed" });
       }
