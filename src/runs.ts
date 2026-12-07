@@ -57,6 +57,17 @@ export interface FailedRun {
   since: string;
 }
 
+/** A branch awaiting merge: it passed review and the gates but is not in the base yet. */
+export interface AwaitingMerge {
+  ticket: string;
+  branch: string;
+  signal?: Signal;
+  question?: string;
+  /** The merger's attempts in a row that left the branch out of the base. */
+  failedMerges: number;
+  since: string;
+}
+
 /** A question an AFK run asked, open until the operator answers it. */
 export interface AskedQuestion extends Question {
   ticket: string;
@@ -107,6 +118,9 @@ export class RunStore {
       CREATE TABLE IF NOT EXISTS flagged (ticket TEXT PRIMARY KEY, flags TEXT NOT NULL, since TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS looping (ticket TEXT PRIMARY KEY, fix_runs INTEGER NOT NULL, since TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_base (ticket TEXT PRIMARY KEY, runs INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS awaiting_merge (
+        ticket TEXT PRIMARY KEY, branch TEXT NOT NULL, signal TEXT, question TEXT, failed_merges INTEGER NOT NULL DEFAULT 0, since TEXT NOT NULL
+      );
     `);
     // A database made before sessions has no log column, one made before resume no cwd, one before verification no verification.
     const columns = this.db.prepare("SELECT name FROM pragma_table_info('runs')").all() as { name: string }[];
@@ -232,6 +246,42 @@ export class RunStore {
 
   loopBases(): { ticket: string; runs: number }[] {
     return this.db.prepare("SELECT ticket, runs FROM loop_base").all() as { ticket: string; runs: number }[];
+  }
+
+  /** The ticket's branch passed review and the gates: it waits for the merger, with its run's ending. */
+  awaitMerge(ticket: string, branch: string, ending: { signal?: Signal; question?: string }, since: string): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO awaiting_merge (ticket, branch, signal, question, since) VALUES (?, ?, ?, ?, ?)")
+      .run(ticket, branch, ending.signal ?? null, ending.question ?? null, since);
+  }
+
+  awaitingMerge(): AwaitingMerge[] {
+    const rows = this.db.prepare("SELECT ticket, branch, signal, question, failed_merges, since FROM awaiting_merge ORDER BY since").all() as {
+      ticket: string; branch: string; signal: Signal | null; question: string | null; failed_merges: number; since: string;
+    }[];
+    return rows.map((row) => ({
+      ticket: row.ticket,
+      branch: row.branch,
+      ...(row.signal === null ? {} : { signal: row.signal }),
+      ...(row.question === null ? {} : { question: row.question }),
+      failedMerges: row.failed_merges,
+      since: row.since,
+    }));
+  }
+
+  /** The merger left the branch out of the base once more; `since` dates the inbox item. */
+  mergeFailed(ticket: string, since: string): void {
+    this.db.prepare("UPDATE awaiting_merge SET failed_merges = failed_merges + 1, since = ? WHERE ticket = ?").run(since, ticket);
+  }
+
+  /** The operator dismissed the merge failure: the merger gets the branch again. */
+  retryMerge(ticket: string): void {
+    this.db.prepare("UPDATE awaiting_merge SET failed_merges = 0 WHERE ticket = ?").run(ticket);
+  }
+
+  /** The branch was merged, or is gone. */
+  merged(ticket: string): void {
+    this.db.prepare("DELETE FROM awaiting_merge WHERE ticket = ?").run(ticket);
   }
 
   /** The operator dismissed an inbox item; it stays out of the inbox. */

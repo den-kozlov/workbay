@@ -14,7 +14,7 @@ import type { Comment, Ticket, TicketSummary } from "./source.ts";
 import { roleFor, type Role, type RoleConfig, type RunConfig, type StageView } from "./workflow.ts";
 import type { LifecycleEvent, LifecycleInfo } from "./plugin.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
-import { databaseOf, RunStore, type HistoryEntry, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
+import { databaseOf, type AwaitingMerge, RunStore, type HistoryEntry, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { branchOf, worktreeProvider, type Env, type SandboxProvider } from "./sandbox.ts";
 import { defaultPriority, inboxOrder, type AnswerRoute, type InboxItem, type InboxSection, type Question } from "./inbox.ts";
 import { claudeAgentAdapter, hookEvents, launchSettings, MalformedSettings, projectSettings, titleOf, type AgentAdapter, type ClaudeSettings, type HookEvent, type Pty, type PtySpawn, type SessionView } from "./sessions.ts";
@@ -148,8 +148,6 @@ interface ProjectState {
   polling?: Promise<void>;
   /** Opened on the project's first run or session, or when it opens with sessions to restore. */
   store?: RunStore;
-  /** Tickets whose run ended with a signal: the executor does not take them again. */
-  settled: Set<string>;
   /** The running executor; it ends after a stop. */
   executor?: Promise<void>;
   /** A start claimed before its preflight, so a second start at the same time is refused. */
@@ -261,6 +259,9 @@ function tabMessage(text: string): TabMessage | undefined {
 }
 
 const execFileAsync = promisify(execFile);
+
+/** The merger's failures in a row on a branch before the inbox shows it and the merger stops trying. */
+const maxFailedMerges = 2;
 
 /** How an implementer run ended: the signal and the question of NEEDS-HUMAN. */
 type Ending = Pick<AgentOutcome, "signal" | "question">;
@@ -551,7 +552,6 @@ export async function startDaemon(options: {
     runs.set(view.id, view);
     scopes.set(view.id, { run: view.id, ticket, created: new Set() });
     const done = executeRun(state, store, view, publish, signal).finally(() => {
-      if (view.status === "complete" || view.status === "needs-human") state.settled.add(ticket);
       runs.delete(view.id);
       scopes.delete(view.id);
       runsDone.delete(done);
@@ -650,6 +650,11 @@ export async function startDaemon(options: {
     return (state.store ??= new RunStore(state.project.path));
   }
 
+  /** The project's store when it has a database; reading does not create one. */
+  function existingStore(state: ProjectState): RunStore | undefined {
+    return state.store ?? (existsSync(databaseOf(state.project.path)) ? storeOf(state) : undefined);
+  }
+
   /** The sessions, open questions, flags and loops of the project's SQLite; the sessions the last daemon left running died with it. */
   async function restoreSessions(state: ProjectState): Promise<void> {
     if (!existsSync(databaseOf(state.project.path))) return;
@@ -696,7 +701,7 @@ export async function startDaemon(options: {
     return (await sandbox.create({ project: state.project.name, repo: state.project.path, id: ticket, prepare })).path;
   }
 
-  /** Open tickets in the executor's ready stage that no open ticket blocks and no run holds or has settled. */
+  /** Open tickets in the executor's ready stage that no open ticket blocks, no run holds, no open question holds and with no branch awaiting merge. */
   async function readyTickets(state: ProjectState): Promise<ReadyTicket[] | undefined> {
     const { executor } = await state.worker.runConfig();
     if (executor === undefined) return undefined;
@@ -705,13 +710,15 @@ export async function startDaemon(options: {
     await refresh(state);
     const { tickets } = state.view;
     const closedIds = new Set(tickets.filter((ticket) => ticket.state === "closed").map((ticket) => ticket.id));
+    const awaiting = new Set(existingStore(state)?.awaitingMerge().map(({ ticket }) => ticket));
     return tickets
       .filter(
         (ticket) =>
           ticket.state === "open" &&
           ticket.stage === executor.ready &&
           ticket.blockedBy.every((blocker) => closedIds.has(blocker)) &&
-          !state.settled.has(ticket.id) &&
+          !state.questions.has(ticket.id) &&
+          !awaiting.has(ticket.id) &&
           !state.looping.has(ticket.id) &&
           !hasActiveRun(state.project.name, ticket.id),
       )
@@ -764,7 +771,7 @@ export async function startDaemon(options: {
 
   function startExecutor(state: ProjectState): Promise<void> {
     const project = state.project.name;
-    /** How each implemented ticket's run ended, until its branch goes to the merger. */
+    /** How each implemented ticket's run ended, until its branch passes review and the gates. */
     const endings = new Map<string, Ending>();
     return runExecutor(
       {
@@ -780,10 +787,11 @@ export async function startDaemon(options: {
         },
         review: (ticket) => review(state, ticket),
         verify: (ticket) => verify(state, ticket),
-        async merge(tickets) {
-          await merge(state, tickets.map((ticket) => ({ ticket, ...endings.get(ticket) })));
-          for (const ticket of tickets) endings.delete(ticket);
+        async awaitMerge(ticket) {
+          storeOf(state).awaitMerge(ticket, branchOf(ticket), endings.get(ticket) ?? {}, new Date().toISOString());
+          endings.delete(ticket);
         },
+        merge: () => merge(state),
         async settings() {
           const { executor } = await state.worker.runConfig();
           return { parallelism: executor?.parallelism ?? 3, maxPlannerFailures: executor?.maxPlannerFailures ?? 3 };
@@ -893,10 +901,13 @@ export async function startDaemon(options: {
       items.push({ ...withTicket({ id: `question:${project}:${ticket}`, kind: "question", ticket, reason: question.question, since }), question, parents: parentsOf(ticket) });
     }
     // A project without a database yet has no failures and no dismissals; reading the inbox does not create one.
-    const store = state.store ?? (existsSync(databaseOf(state.project.path)) ? storeOf(state) : undefined);
+    const store = existingStore(state);
     for (const failed of store?.failures() ?? []) {
       const url = failed.mode === "pty" ? { url: `/sessions/${failed.id}` } : {};
       items.push(withTicket({ id: `failure:${failed.id}`, kind: "failure", ticket: failed.ticket, reason: failed.error, since: failed.since, ...url }));
+    }
+    for (const { ticket, failedMerges, since } of store?.awaitingMerge() ?? []) {
+      if (failedMerges >= maxFailedMerges) items.push(withTicket({ id: `failure:merge:${project}:${ticket}`, kind: "failure", ticket, reason: "merge failed", since }));
     }
     for (const [ticket, { fixRuns, since }] of state.looping) {
       items.push(withTicket({ id: `loop:${project}:${ticket}`, kind: "loop", ticket, reason: `${fixRuns} fix runs; the executor leaves it to you`, since }));
@@ -953,7 +964,6 @@ export async function startDaemon(options: {
     await state.worker.transition(ticket, to === "agent" ? (executor?.ready ?? "ready-for-agent") : (executor?.triage ?? "needs-triage"));
     storeOf(state).answer(ticket, text, to, new Date().toISOString());
     state.questions.delete(ticket);
-    state.settled.delete(ticket);
     broadcast({ type: "inbox-changed" });
     await state.polling;
     await refresh(state);
@@ -968,8 +978,13 @@ export async function startDaemon(options: {
   async function dismiss(id: string): Promise<void> {
     const [kind, project, ticket] = id.split(":");
     const state = [...projects.values()].find((candidate) => candidate.project.name === project);
+    const [, mergeProject, mergeTicket] = /^failure:merge:([^:]+):(.+)$/.exec(id) ?? [];
+    const mergeState = [...projects.values()].find((candidate) => candidate.project.name === mergeProject);
     const failed = kind === "failure" ? projectOfFailure(id) : undefined;
-    if (failed !== undefined) storeOf(failed).dismiss(id, new Date().toISOString());
+    if (mergeState !== undefined && mergeTicket !== undefined && existingStore(mergeState)?.awaitingMerge().some(({ ticket }) => ticket === mergeTicket) === true) {
+      // The branch still awaits merge; the merger tries it again from the next iteration.
+      storeOf(mergeState).retryMerge(mergeTicket);
+    } else if (failed !== undefined) storeOf(failed).dismiss(id, new Date().toISOString());
     else if (kind === "flag" && ticket !== undefined && state?.flagged.delete(ticket) === true) {
       storeOf(state).unflag(ticket);
       await refresh(state);
@@ -1046,40 +1061,53 @@ export async function startDaemon(options: {
   }
 
   /**
-   * The merger merges the branches not yet in the base (git tells, not a state file); plugins get mergeDone
-   * with the merged branches; then each merged ticket is closed with its branch and worktree, or, when its run
-   * needed the human, stays open with the question.
+   * The branches awaiting merge: a branch gone from the repo is dropped (its ticket is ready for a fix run); the
+   * merger merges those not yet in the base (git tells) and not failed `maxFailedMerges` times in a row; plugins get
+   * mergeDone with the merged branches; then each merged ticket is closed with its branch and worktree, or, when its
+   * run needed the human, stays open with the question.
    */
-  async function merge(state: ProjectState, tickets: ({ ticket: string } & Ending)[]): Promise<void> {
+  async function merge(state: ProjectState): Promise<void> {
+    const store = existingStore(state);
+    const awaiting = store?.awaitingMerge() ?? [];
+    if (store === undefined || awaiting.length === 0) return;
     const config = await state.worker.runConfig();
     const role = config.roles?.merger;
     const template = config.prompts?.merge;
-    if (template === undefined) return;
-    if (role === undefined) throw new Error("workflow.roles.merger is not set");
     const repo = state.project.path;
-    const merged = (ticket: string) =>
-      execFileAsync("git", ["merge-base", "--is-ancestor", `refs/heads/${branchOf(ticket)}`, "HEAD"], { cwd: repo }).then(() => true, () => false);
-    const pending: { ticket: string; branch: string }[] = [];
-    for (const { ticket } of tickets) {
-      if (!(await merged(ticket))) pending.push({ ticket, branch: branchOf(ticket) });
+    const git = (...args: string[]) => execFileAsync("git", args, { cwd: repo }).then(() => true, () => false);
+    const merged = (branch: string) => git("merge-base", "--is-ancestor", `refs/heads/${branch}`, "HEAD");
+    const present: AwaitingMerge[] = [];
+    for (const branch of awaiting) {
+      if (await git("rev-parse", "--verify", "--quiet", `refs/heads/${branch.branch}`)) present.push(branch);
+      else store.merged(branch.ticket);
     }
-    if (pending.length > 0) {
+    const pending: AwaitingMerge[] = [];
+    for (const branch of present) {
+      if (branch.failedMerges < maxFailedMerges && !(await merged(branch.branch))) pending.push(branch);
+    }
+    if (pending.length > 0 && template !== undefined) {
+      if (role === undefined) throw new Error("workflow.roles.merger is not set");
       broadcast({ type: "executor", project: state.project.name, event: "merge", tickets: pending.map(({ ticket }) => ticket) });
       await runner.run({
         cwd: repo,
-        prompt: fill(template, config, { BRANCHES: JSON.stringify(pending) }),
+        prompt: fill(template, config, { BRANCHES: JSON.stringify(pending.map(({ ticket, branch }) => ({ ticket, branch }))) }),
         model: role.model,
         ...(role.effort === undefined ? {} : { effort: role.effort }),
         env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name },
         ...cut(state),
       });
     }
-    const done: typeof tickets = [];
-    for (const ending of tickets) {
-      if (await merged(ending.ticket)) done.push(ending);
+    const done: AwaitingMerge[] = [];
+    for (const branch of present) {
+      if (await merged(branch.branch)) done.push(branch);
+      else if (pending.includes(branch) && template !== undefined && state.stop !== "hard") {
+        store.mergeFailed(branch.ticket, new Date().toISOString());
+        if (branch.failedMerges + 1 >= maxFailedMerges) broadcast({ type: "inbox-changed" });
+      }
     }
-    if (done.length > 0) await lifecycle(state, "mergeDone", { merged: done.map(({ ticket }) => branchOf(ticket)) });
+    if (done.length > 0) await lifecycle(state, "mergeDone", { merged: done.map(({ branch }) => branch) });
     for (const { ticket, signal, question } of done) {
+      store.merged(ticket);
       if (signal === "NEEDS-HUMAN") {
         await state.worker.comment(ticket, `**Merged, left open for the human:** ${question ?? "the run ended with NEEDS-HUMAN"}`);
         continue;
@@ -1259,7 +1287,6 @@ export async function startDaemon(options: {
       entered: new Map(),
       polled: false,
       stages: {},
-      settled: new Set(),
       questions: new Map(),
       flagged: new Map(),
       looping: new Map(),

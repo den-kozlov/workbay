@@ -56,8 +56,10 @@ export interface ExecutorHost {
   review(ticket: string): Promise<boolean>;
   /** Runs the gates on the ticket's branch before it may merge: true when they pass. */
   verify(ticket: string): Promise<boolean>;
-  /** Merges the tickets' branches into the base and closes what was merged. */
-  merge(tickets: string[]): Promise<void>;
+  /** The ticket's branch passed review and the gates: it is a branch awaiting merge until it is in the base. */
+  awaitMerge(ticket: string): Promise<void>;
+  /** Merges the branches awaiting merge into the base and closes what was merged. */
+  merge(): Promise<void>;
   settings(): Promise<{ parallelism: number; maxPlannerFailures: number }>;
   /** Waits `ms`, or less when the executor stops. */
   idle(ms: number): Promise<void>;
@@ -89,6 +91,8 @@ export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Prom
   await host.lifecycle("runEnd", {});
 
   async function iterate(): Promise<boolean> {
+    // The branches a failed merger or a hard stop left wait for no plan; a merge that fails does not hold the ready tickets back.
+    await host.merge().catch(() => undefined);
     const ready = await host.ready();
     if (ready === undefined || ready.length === 0) return false;
     const key = readySetKey(ready);
@@ -115,18 +119,20 @@ export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Prom
       return false;
     }
     idleKey = undefined;
-    const sound = new Set<string>();
+    let sound = false;
     // Verification has its own slot: an implementer slot is free again as soon as its review ends.
     const verifySlot = serial();
     const verifications: Promise<void>[] = [];
     await pool(planned, parallelism, () => host.stopped(), async (id) => {
       if (!(await host.implement(id)) || host.halted() || !(await host.review(id))) return;
       verifications.push(verifySlot(async () => {
-        if (!host.halted() && (await host.verify(id).catch(() => false))) sound.add(id);
+        if (host.halted() || !(await host.verify(id).catch(() => false))) return;
+        await host.awaitMerge(id);
+        sound = true;
       }));
     });
     await Promise.all(verifications);
-    if (sound.size > 0 && !host.halted()) await host.merge(planned.filter((id) => sound.has(id)));
+    if (sound && !host.halted()) await host.merge();
     return true;
   }
 }
