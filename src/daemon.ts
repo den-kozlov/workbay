@@ -1093,13 +1093,20 @@ export async function startDaemon(options: {
     return scope;
   }
 
+  /** Both roads of the agent, the CLI and the MCP server, land here, so a question reaches the inbox from either. */
   async function perform(state: ProjectState, operation: TaskOperation, scope: RunScope | undefined): Promise<unknown> {
+    let result: unknown;
     try {
-      return await performTask(state.worker, operation, scope);
+      result = await performTask(state.worker, operation, scope);
     } catch (error) {
       if (error instanceof OutOfScope) throw new HttpError(403, error.message);
       throw error;
     }
+    if (operation.op === "needs-human") {
+      const { op, id, ...question } = operation;
+      ask(state, id, question);
+    }
+    return result;
   }
 
   async function routeTask(state: ProjectState, method: string, rest: string[], request: IncomingMessage): Promise<[number, unknown]> {
@@ -1134,15 +1141,14 @@ export async function startDaemon(options: {
     } else if (method === "POST" && sub === "needs-human") {
       const body = await readBody(request);
       const recommended = optionalString(body, "recommended");
-      const question: Question = {
+      operation = {
+        op: "needs-human",
+        id,
         question: stringField(body, "question"),
         steps: stringList(body, "steps"),
         options: stringList(body, "options"),
         ...(recommended === undefined ? {} : { recommended }),
       };
-      await perform(state, { op: "needs-human", id, ...question }, scope);
-      ask(state, id, question);
-      return [204, undefined];
     } else {
       throw new HttpError(404, "not found");
     }
