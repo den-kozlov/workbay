@@ -2,11 +2,12 @@ import { z } from "zod";
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import type { TaskSource, Ticket } from "./source.ts";
 
-/** A button of a stage. With `to` it moves the ticket to that stage; `kind` and the rest describe a session (#28). */
+/** A button of a stage. With `to` it moves the ticket to that stage; `kind` and the rest describe a session. */
 export interface Action {
   label?: string;
   to?: string;
   kind?: "pty" | "sdk";
+  /** The opening prompt of a session, any text; `{{TICKET}}` stands for the ticket id. `prompt` is the same. */
   command?: string;
   prompt?: string;
   model?: string;
@@ -51,7 +52,7 @@ export interface Workflow {
 
 /** The serializable part of a stage that the daemon and the page see. */
 export interface StageView {
-  actions: { id: string; label: string; to?: string }[];
+  actions: ({ id: string; label: string } & Pick<Action, "to" | "kind" | "command" | "prompt" | "model" | "cwd">)[];
   display?: Stage["display"];
 }
 
@@ -116,11 +117,7 @@ export function stageViews(workflow: Workflow): Record<string, StageView> {
     Object.entries(workflow.stages ?? {}).map(([name, stage]) => [
       name,
       {
-        actions: Object.entries(stage.actions ?? {}).map(([id, action]) => ({
-          id,
-          label: action.label ?? id,
-          ...(action.to === undefined ? {} : { to: action.to }),
-        })),
+        actions: Object.entries(stage.actions ?? {}).map(([id, { label = id, ...action }]) => ({ id, label, ...action })),
         ...(stage.display === undefined ? {} : { display: stage.display }),
       },
     ]),

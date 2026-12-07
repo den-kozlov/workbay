@@ -1,3 +1,8 @@
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import type { SessionView } from "./sessions.ts";
+
 // The browser view of the daemon: the task tree of all projects, laid out after
 // the v1 prototype (docs/prototypes/task-tree.html, D22).
 export const page = `<!doctype html>
@@ -152,9 +157,15 @@ function renderProject(project) {
         button.dataset.action = action.id;
         button.addEventListener("click", async () => {
           button.disabled = true;
+          // Opened inside the click, before the await, so the browser does not block it as a popup.
+          const tab = action.kind === "pty" ? window.open("", "_blank") : null;
           const path = [project.name, "tickets", ticket.id, "actions", action.id].map(encodeURIComponent).join("/");
           const response = await fetch("/api/projects/" + path, { method: "POST" });
-          if (!response.ok) alert((await response.json()).error);
+          const body = await response.json();
+          if (!response.ok) {
+            tab?.close();
+            alert(body.error);
+          } else if (tab) tab.location = body.url;
           button.disabled = false;
         });
         bar.append(button);
@@ -233,3 +244,65 @@ listen();
 </body>
 </html>
 `;
+
+const resolve = createRequire(import.meta.url).resolve;
+const xtermAssets = {
+  "xterm.js": resolve("@xterm/xterm"),
+  "xterm.css": join(dirname(dirname(resolve("@xterm/xterm"))), "css", "xterm.css"),
+  "addon-fit.js": resolve("@xterm/addon-fit"),
+};
+
+export type XtermAsset = keyof typeof xtermAssets;
+
+export function isXtermAsset(name: string): name is XtermAsset {
+  return Object.hasOwn(xtermAssets, name);
+}
+
+export function xtermAsset(name: XtermAsset): Promise<Buffer> {
+  return readFile(xtermAssets[name]);
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"]/g, (char) => `&#${char.charCodeAt(0)};`);
+}
+
+/** A session's tab: an xterm.js terminal on the session's socket, titled \`project · #ticket · type · status\`. */
+export function sessionPage(session: SessionView): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>${escapeHtml(session.title)}</title>
+<link rel="stylesheet" href="/assets/xterm.css">
+<style>html,body{margin:0;height:100%;background:#000}#terminal{height:100%}</style>
+</head>
+<body>
+<div id="terminal"></div>
+<script src="/assets/xterm.js"></script>
+<script src="/assets/addon-fit.js"></script>
+<script>
+const id = ${JSON.stringify(session.id).replace(/</g, "\\u003c")};
+const term = new Terminal({ cursorBlink: true, fontFamily: "ui-monospace, monospace" });
+const fitAddon = new FitAddon.FitAddon();
+term.loadAddon(fitAddon);
+term.open(document.getElementById("terminal"));
+const socket = new WebSocket(location.origin.replace(/^http/, "ws") + "/api/sessions/" + encodeURIComponent(id) + "/pty");
+const send = (message) => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message));
+function fit() {
+  fitAddon.fit();
+  send({ type: "resize", cols: term.cols, rows: term.rows });
+}
+socket.addEventListener("open", fit);
+addEventListener("resize", fit);
+socket.addEventListener("message", (event) => {
+  const message = JSON.parse(event.data);
+  if (message.type === "data") term.write(message.data);
+  if (message.type === "status") document.title = message.title;
+});
+term.onData((data) => send({ type: "input", data }));
+term.focus();
+</script>
+</body>
+</html>
+`;
+}
