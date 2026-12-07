@@ -15,6 +15,8 @@ export type RpcCall =
   | { method: "stages" }
   | { method: "transition"; ticketId: string; to: string }
   | { method: "enter"; ticket: Ticket; stage: string }
+  | { method: "on"; ticket: Ticket; stage: string; key: string; event: unknown }
+  | { method: "inbox"; ticket: Ticket; stage: string }
   | { method: "runConfig" }
   | { method: "comment"; ticketId: string; body: string }
   | { method: "close"; ticketId: string }
@@ -71,6 +73,12 @@ async function handle(request: RpcRequest): Promise<unknown> {
     case "enter":
       await workflow.stages?.[request.stage]?.onEnter?.({ ticket: request.ticket, source: workflow.source });
       return null;
+    case "on":
+      await workflow.stages?.[request.stage]?.on?.[request.key]?.({ ticket: request.ticket, source: workflow.source, event: request.event });
+      return null;
+    case "inbox":
+      // IPC drops undefined; null is "no reason".
+      return workflow.stages?.[request.stage]?.inbox?.(request.ticket) ?? null;
     case "runConfig": {
       const { roles, prompts, gates, prepare, executor } = workflow;
       return { roles, prompts, gates, prepare, executor };

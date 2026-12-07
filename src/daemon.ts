@@ -138,7 +138,7 @@ interface ProjectState {
   reloadTimer?: NodeJS.Timeout;
   reloads: number;
   /** The last viewed ticket by id, with its stage: viewed again only when its `changeKey` changes. */
-  cache: Map<string, { changeKey: string; view: TicketView }>;
+  cache: Map<string, Viewed>;
   /** The last stage seen of each ticket; it outlives reloads, so a reload fires no onEnter. */
   entered: Map<string, string>;
   /** Until the first poll ends, a ticket's stage is where it already was, not a stage it enters. */
@@ -170,6 +170,14 @@ interface ProjectState {
   looping: Map<string, { fixRuns: number; since: string }>;
   /** The implementer runs of a ticket when the operator dismissed its loop; fix runs count from there. */
   loopBase: Map<string, number>;
+}
+
+/** A ticket as the last poll viewed it: the tree's view, the ticket itself and its stage's `inbox` reason. */
+interface Viewed {
+  changeKey: string;
+  view: TicketView;
+  ticket: Ticket;
+  rule?: string;
 }
 
 /** An inbox item of a failure, before the daemon adds the ticket's title and blocking count. */
@@ -373,9 +381,9 @@ export async function startDaemon(options: {
     for (const client of sockets.clients) client.send(message);
   }
 
-  async function ticketView(state: ProjectState, worker: ProjectWorker, summary: TicketSummary): Promise<TicketView> {
+  async function ticketView(state: ProjectState, worker: ProjectWorker, summary: TicketSummary): Promise<Viewed> {
     const cached = state.cache.get(summary.id);
-    if (cached?.changeKey === summary.changeKey) return cached.view;
+    if (cached?.changeKey === summary.changeKey) return cached;
     const ticket = await worker.viewTicket(summary.id);
     const { id, title, labels, assignees, parent, children, blockedBy, blocking, updatedAt } = ticket;
     const followUpOf = /follow-up of #(\S+?)[.,;:)]?(?:\s|$)/i.exec(ticket.body)?.[1];
@@ -383,7 +391,11 @@ export async function startDaemon(options: {
     const before = state.entered.get(id);
     state.entered.set(id, stage);
     if (state.polled && before !== stage) await worker.enter(ticket, stage);
-    return {
+    const rule = await worker.inbox(ticket, stage).catch((error: unknown) => {
+      process.stderr.write(`workbay: ${state.project.name}: inbox of ticket ${id}: ${(error as Error).message}\n`);
+      return undefined;
+    });
+    const view: TicketView = {
       id,
       title,
       stage,
@@ -397,6 +409,16 @@ export async function startDaemon(options: {
       ...(followUpOf === undefined ? {} : { followUpOf }),
       updatedAt,
     };
+    return { changeKey: summary.changeKey, view, ticket, ...(rule === undefined ? {} : { rule }) };
+  }
+
+  /** Calls the `on[key]` handler of the ticket's stage; a handler's error goes to stderr and changes nothing else. */
+  function fireOn(state: ProjectState, ticketId: string, key: string, event: unknown): void {
+    const viewed = state.cache.get(ticketId);
+    if (viewed === undefined) return;
+    state.worker.on(viewed.ticket, viewed.view.stage, key, event).catch((error: unknown) => {
+      process.stderr.write(`workbay: ${state.project.name}: on.${key} of ticket ${ticketId}: ${(error as Error).message}\n`);
+    });
   }
 
   function refresh(state: ProjectState): Promise<void> {
@@ -416,14 +438,14 @@ export async function startDaemon(options: {
     try {
       // Closed tickets too: the tree shows them on "Show closed" and needs them to tell a closed blocker from an open one.
       const summaries = await worker.listTickets();
-      const views = await Promise.all(summaries.map((summary) => ticketView(state, worker, summary)));
+      const viewed = await Promise.all(summaries.map((summary) => ticketView(state, worker, summary)));
       // A reload swapped the worker while this poll ran; the new worker's poll has the answer.
       if (state.worker !== worker) return;
       // A new comment changes the changeKey but not the tree, and the session panels show it.
       changed = summaries.some((summary) => state.cache.get(summary.id)?.changeKey !== summary.changeKey);
-      state.cache = new Map(summaries.map((summary, at) => [summary.id, { changeKey: summary.changeKey, view: views[at]! }]));
+      state.cache = new Map(viewed.map((entry) => [entry.view.id, entry]));
       state.polled = true;
-      next = { ...state.project, tickets: views.map((view) => withSubstate(state, view)), stages: state.stages };
+      next = { ...state.project, tickets: viewed.map(({ view }) => withSubstate(state, view)), stages: state.stages };
     } catch (error) {
       if (state.worker !== worker) return;
       next = { ...state.project, tickets: state.view.tickets, stages: state.stages, error: (error as Error).message };
@@ -531,6 +553,7 @@ export async function startDaemon(options: {
         if (event.note !== undefined) view.note = event.note;
       }
       broadcast({ type: "run-event", project: state.project.name, event });
+      fireOn(state, ticket, event.type, event);
     };
     runs.set(view.id, view);
     scopes.set(view.id, { run: view.id, ticket, created: new Set() });
@@ -799,6 +822,7 @@ export async function startDaemon(options: {
     if (!isHookEvent(event)) throw new HttpError(400, `unknown hook event ${String(event)}`);
     session.hooked = true;
     clearTimeout(session.quiet);
+    fireOn(projectNamed(session.view.project), session.view.ticket, event, body);
     if (event === "PreToolUse") {
       setWaiting(session, false);
       const cwd = typeof body.cwd === "string" ? body.cwd : undefined;
@@ -886,6 +910,9 @@ export async function startDaemon(options: {
       const id = `follow-up:${project}:${view.id}`;
       if (view.followUpOf === undefined || view.state !== "open" || dismissed.has(id)) continue;
       items.push(withTicket({ id, kind: "follow-up", ticket: view.id, reason: `follow-up of #${view.followUpOf}`, since: view.updatedAt }));
+    }
+    for (const { view, rule } of state.cache.values()) {
+      if (rule !== undefined) items.push(withTicket({ id: `rule:${project}:${view.id}`, kind: "rule", ticket: view.id, reason: rule, since: view.updatedAt }));
     }
     // A workflow that fails to load still has an inbox, in the default order.
     const priorities = await state.worker.priority(items).catch(() => items.map(defaultPriority));

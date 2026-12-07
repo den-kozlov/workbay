@@ -3,9 +3,10 @@
 
 /**
  * `waiting`: a PTY session waits for input; `question`: an AFK run asked the operator; `failure`: a run or a session failed;
- * `follow-up`: an open follow-up ticket; `flag`: a run flagged as risky; `loop`: a ticket that took too many fix runs.
+ * `follow-up`: an open follow-up ticket; `flag`: a run flagged as risky; `loop`: a ticket that took too many fix runs;
+ * `rule`: a ticket whose stage's `inbox(ticket)` gave a reason.
  */
-export type InboxKind = "waiting" | "question" | "failure" | "follow-up" | "flag" | "loop";
+export type InboxKind = "waiting" | "question" | "failure" | "follow-up" | "flag" | "loop" | "rule";
 
 /** What an AFK agent asks with `workbay task needs-human`. */
 export interface Question {

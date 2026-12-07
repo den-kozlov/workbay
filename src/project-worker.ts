@@ -83,6 +83,16 @@ export class ProjectWorker {
     await this.call({ method: "enter", ticket, stage });
   }
 
+  /** Calls the stage's `on[key]` handler, when it has one. */
+  async on(ticket: Ticket, stage: string, key: string, event: unknown): Promise<void> {
+    await this.call({ method: "on", ticket, stage, key, event });
+  }
+
+  /** The stage's `inbox` reason for the ticket. */
+  async inbox(ticket: Ticket, stage: string): Promise<string | undefined> {
+    return ((await this.call({ method: "inbox", ticket, stage })) as string | null) ?? undefined;
+  }
+
   runConfig(): Promise<RunConfig> {
     return this.call({ method: "runConfig" }) as Promise<RunConfig>;
   }
