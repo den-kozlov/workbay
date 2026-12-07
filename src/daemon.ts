@@ -13,6 +13,8 @@ import type { StageView } from "./workflow.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
+import { serveMcp } from "./mcp.ts";
+import { OutOfScope, performTask, type RunScope, type TaskOperation } from "./tasks.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
 export interface TicketView {
@@ -163,6 +165,8 @@ export async function startDaemon(options: {
   /** The active runs by id; a ticket has at most one (D20). */
   const runs = new Map<string, RunView>();
   const runsDone = new Set<Promise<void>>();
+  /** What each active run may write to in the tracker, by run id. */
+  const scopes = new Map<string, RunScope>();
   let closed = false;
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => sendJson(response, 500, { error: String(error) }));
@@ -266,8 +270,10 @@ export async function startDaemon(options: {
       broadcast({ type: "run-event", project: state.project.name, event });
     };
     runs.set(view.id, view);
+    scopes.set(view.id, { ticket, created: new Set() });
     const done = executeRun(state, store, view, publish).finally(() => {
       runs.delete(view.id);
+      scopes.delete(view.id);
       runsDone.delete(done);
       void refresh(state);
     });
@@ -299,7 +305,8 @@ export async function startDaemon(options: {
         prompt: template.replaceAll("{{TICKET}}", view.ticket),
         model: role.model,
         ...(role.effort === undefined ? {} : { effort: role.effort }),
-        env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket },
+        env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket, WORKBAY_RUN: run },
+        mcpUrl: `${url}/api/runs/${run}/mcp`,
       });
       const { signal, question } = outcome;
       publish({ type: "agent-end", run, ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) });
@@ -324,32 +331,59 @@ export async function startDaemon(options: {
     }
   }
 
+  /** The scope of an active run, named by the run id the agent sends; a run that ended has none. */
+  function scopeOf(run: string | undefined): RunScope | undefined {
+    if (run === undefined) return undefined;
+    const scope = scopes.get(run);
+    if (scope === undefined) throw new HttpError(404, `no active run ${run}`);
+    return scope;
+  }
+
+  async function perform(state: ProjectState, operation: TaskOperation, scope: RunScope | undefined): Promise<unknown> {
+    try {
+      return await performTask(state.worker, operation, scope);
+    } catch (error) {
+      if (error instanceof OutOfScope) throw new HttpError(403, error.message);
+      throw error;
+    }
+  }
+
   async function routeTask(state: ProjectState, method: string, rest: string[], request: IncomingMessage): Promise<[number, unknown]> {
-    const { worker } = state;
+    const header = request.headers["x-workbay-run"];
+    const scope = scopeOf(typeof header === "string" ? header : undefined);
     const [id, sub] = rest;
     if (method === "POST" && id === undefined) {
       const body = await readBody(request);
       const parent = optionalString(body, "parent");
-      return [201, await worker.create({ title: stringField(body, "title"), body: stringField(body, "body"), ...(parent === undefined ? {} : { parent }) })];
+      const followUpOf = optionalString(body, "followUpOf");
+      const operation: TaskOperation = {
+        op: "create",
+        title: stringField(body, "title"),
+        body: stringField(body, "body"),
+        ...(parent === undefined ? {} : { parent }),
+        ...(followUpOf === undefined ? {} : { followUpOf }),
+      };
+      return [201, await perform(state, operation, scope)];
     }
     if (id === undefined) throw new HttpError(404, "not found");
-    if (method === "GET" && sub === undefined) return [200, await worker.viewTicket(id)];
+    if (method === "GET" && sub === undefined) return [200, await perform(state, { op: "view", id }, scope)];
+    let operation: TaskOperation;
     if (method === "PATCH" && sub === undefined) {
       const body = await readBody(request);
       const title = optionalString(body, "title");
       const text = optionalString(body, "body");
-      await worker.edit(id, { ...(title === undefined ? {} : { title }), ...(text === undefined ? {} : { body: text }) });
-      return [204, undefined];
+      operation = { op: "edit", id, ...(title === undefined ? {} : { title }), ...(text === undefined ? {} : { body: text }) };
+    } else if (method === "POST" && sub === "comments") {
+      operation = { op: "comment", id, body: stringField(await readBody(request), "body") };
+    } else if (method === "POST" && sub === "blockers") {
+      operation = { op: "block", id, blocker: stringField(await readBody(request), "blocker") };
+    } else if (method === "POST" && sub === "needs-human") {
+      operation = { op: "needs-human", id, question: stringField(await readBody(request), "question") };
+    } else {
+      throw new HttpError(404, "not found");
     }
-    if (method === "POST" && sub === "comments") {
-      await worker.comment(id, stringField(await readBody(request), "body"));
-      return [204, undefined];
-    }
-    if (method === "POST" && sub === "blockers") {
-      await worker.linkBlocker(id, stringField(await readBody(request), "blocker"));
-      return [204, undefined];
-    }
-    throw new HttpError(404, "not found");
+    await perform(state, operation, scope);
+    return [204, undefined];
   }
 
   async function open(project: Project): Promise<void> {
@@ -438,6 +472,12 @@ export async function startDaemon(options: {
     } else if (request.method === "POST" && api === "api" && collection === "projects" && name !== undefined && kind === "runs" && rest.length === 0) {
       const state = projectNamed(name);
       json(202, startRun(state, stringField(await readBody(request), "ticket")));
+    } else if (api === "api" && collection === "runs" && name !== undefined && kind === "mcp" && rest.length === 0) {
+      const run = runs.get(name);
+      if (run === undefined) return json(404, { error: `no active run ${name}` });
+      const state = projectNamed(run.project);
+      const scope = scopeOf(name);
+      await serveMcp(request, response, (operation) => perform(state, operation, scope));
     } else if (request.method === "GET" && path === "/api/runs") {
       json(200, [...runs.values()]);
     } else if (request.method === "GET" && request.url === "/") {

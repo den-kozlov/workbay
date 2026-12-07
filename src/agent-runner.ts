@@ -11,6 +11,8 @@ export interface AgentRun {
   effort?: EffortLevel;
   /** Added to the agent's environment: WORKBAY_PROJECT and WORKBAY_TICKET let `workbay task …` find its ticket. */
   env: Record<string, string>;
+  /** The daemon MCP server of this run, with the operations of `workbay task …`. */
+  mcpUrl: string;
 }
 
 export interface AgentOutcome {
@@ -37,7 +39,7 @@ export function signalOf(output: string): Pick<AgentOutcome, "signal" | "questio
 
 /** Runs Claude Code through the Agent SDK; the worktree is the agent's whole world, so permissions are bypassed (D9). */
 export const claudeAgentRunner: AgentRunner = {
-  async run({ cwd, prompt, model, effort, env }) {
+  async run({ cwd, prompt, model, effort, env, mcpUrl }) {
     let output = "";
     let sessionId: string | undefined;
     for await (const message of query({
@@ -47,6 +49,7 @@ export const claudeAgentRunner: AgentRunner = {
         model,
         ...(effort === undefined ? {} : { effort }),
         env: { ...process.env, ...env },
+        mcpServers: { workbay: { type: "http", url: mcpUrl } },
         permissionMode: "bypassPermissions",
         allowDangerouslySkipPermissions: true,
       },

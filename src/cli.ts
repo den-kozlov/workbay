@@ -15,7 +15,9 @@ const usage = `Usage:
   workbay task edit <id> [--title <text>] [--body <text> | --body-file <file>]
   workbay task create --title <text> (--body <text> | --body-file <file>) [--parent <id>] [--follow-up-of <id>]
   workbay task block <id> <blocker>
-The project is --project <name>, or WORKBAY_PROJECT, which a run sets for its agent.`;
+  workbay task needs-human <id> (--body <text> | --body-file <file>)
+The project is --project <name>, or WORKBAY_PROJECT, which a run sets for its agent.
+In a run, WORKBAY_RUN limits writes to the run's ticket and the tickets it creates.`;
 
 class UsageError extends Error {}
 
@@ -55,7 +57,7 @@ async function task(home: string, args: string[]): Promise<number> {
   const call = async (method: string, path: string, body?: object): Promise<unknown> => {
     const response = await fetch(`${daemon.url}/api/projects/${encodeURIComponent(project)}/tasks${path}`, {
       method,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...(process.env.WORKBAY_RUN === undefined ? {} : { "x-workbay-run": process.env.WORKBAY_RUN }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (response.status === 204) return undefined;
@@ -83,13 +85,15 @@ async function task(home: string, args: string[]): Promise<number> {
     const title = flag(args, "--title");
     const body = await bodyOf(args);
     if (title === undefined || body === undefined) throw new UsageError("task create needs --title and --body or --body-file");
-    const followUpOf = flag(args, "--follow-up-of");
-    const full = followUpOf === undefined ? body : `${body}\n\nFollow-up of #${followUpOf}.`;
-    const created = (await call("POST", "", { title, body: full, parent: flag(args, "--parent") })) as { id: string };
+    const created = (await call("POST", "", { title, body, parent: flag(args, "--parent"), followUpOf: flag(args, "--follow-up-of") })) as { id: string };
     console.log(created.id);
   } else if (subcommand === "block") {
     if (other === undefined) throw new UsageError("task block needs <id> <blocker>");
     await call("POST", `/${ticketId(id)}/blockers`, { blocker: other });
+  } else if (subcommand === "needs-human") {
+    const question = await bodyOf(args);
+    if (question === undefined) throw new UsageError("task needs-human needs --body or --body-file");
+    await call("POST", `/${ticketId(id)}/needs-human`, { question });
   } else {
     throw new UsageError(`unknown task command: ${subcommand}`);
   }
