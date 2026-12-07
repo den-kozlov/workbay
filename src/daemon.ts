@@ -650,12 +650,15 @@ export async function startDaemon(options: {
     return (state.store ??= new RunStore(state.project.path));
   }
 
-  /** The sessions and open questions of the project's SQLite; the sessions the last daemon left running died with it. */
+  /** The sessions, open questions, flags and loops of the project's SQLite; the sessions the last daemon left running died with it. */
   async function restoreSessions(state: ProjectState): Promise<void> {
     if (!existsSync(databaseOf(state.project.path))) return;
     const store = storeOf(state);
     store.closeOrphans(new Date().toISOString());
     for (const { ticket, ...question } of store.openQuestions()) state.questions.set(ticket, question);
+    for (const { ticket, ...flag } of store.flagged()) state.flagged.set(ticket, flag);
+    for (const { ticket, ...loop } of store.looping()) state.looping.set(ticket, loop);
+    for (const { ticket, runs } of store.loopBases()) state.loopBase.set(ticket, runs);
     for (const row of store.sessions()) {
       if (sessions.has(row.id)) continue;
       const view: SessionView = {
@@ -967,11 +970,15 @@ export async function startDaemon(options: {
     const state = [...projects.values()].find((candidate) => candidate.project.name === project);
     const failed = kind === "failure" ? projectOfFailure(id) : undefined;
     if (failed !== undefined) storeOf(failed).dismiss(id, new Date().toISOString());
-    else if (kind === "flag" && ticket !== undefined && state?.flagged.delete(ticket) === true) await refresh(state);
-    else if (kind === "loop" && ticket !== undefined && state?.looping.has(ticket) === true) {
+    else if (kind === "flag" && ticket !== undefined && state?.flagged.delete(ticket) === true) {
+      storeOf(state).unflag(ticket);
+      await refresh(state);
+    } else if (kind === "loop" && ticket !== undefined && state?.looping.has(ticket) === true) {
       // The loop goes back to the executor; the next maxFixRuns fix runs count from here.
-      state.loopBase.set(ticket, (state.loopBase.get(ticket) ?? 0) + state.looping.get(ticket)!.fixRuns);
+      const base = (state.loopBase.get(ticket) ?? 0) + state.looping.get(ticket)!.fixRuns;
+      state.loopBase.set(ticket, base);
       state.looping.delete(ticket);
+      storeOf(state).unloop(ticket, base);
     } else if (kind === "follow-up" && state !== undefined) storeOf(state).dismiss(id, new Date().toISOString());
     else throw new HttpError(404, `no item ${id} to dismiss`);
     broadcast({ type: "inbox-changed" });
@@ -1124,8 +1131,14 @@ export async function startDaemon(options: {
       const flags = riskFlags(artifacts.diff, { fixRun: implementerRuns > 1, largeChange });
       for (const flag of flags) publish({ type: "flag", run, flag });
       const since = new Date().toISOString();
-      if (flags.length > 0) state.flagged.set(view.ticket, { flags, since });
-      if (fixRuns >= maxFixRuns) state.looping.set(view.ticket, { fixRuns, since });
+      if (flags.length > 0) {
+        state.flagged.set(view.ticket, { flags, since });
+        store.flag(view.ticket, flags, since);
+      }
+      if (fixRuns >= maxFixRuns) {
+        state.looping.set(view.ticket, { fixRuns, since });
+        store.loop(view.ticket, fixRuns, since);
+      }
       if (flags.length > 0 || fixRuns >= maxFixRuns) broadcast({ type: "inbox-changed" });
       if (signal === "NEEDS-HUMAN" || state.questions.has(view.ticket)) {
         const moved = await handToHuman(state, env.path, run, view.ticket, question);
