@@ -64,10 +64,16 @@ function sendJson(response: ServerResponse, status: number, body: unknown): void
   response.end(JSON.stringify(body));
 }
 
+function readWorkflow(projectPath: string): Promise<string | undefined> {
+  return readFile(join(projectPath, ".workbay", "workflow.ts"), "utf8").catch(() => undefined);
+}
+
 interface ProjectState {
   project: Project;
   worker: ProjectWorker;
   view: ProjectView;
+  /** The workflow.ts text the current worker was started from (or failed to load from). */
+  source?: string;
   configError?: string;
   watcher?: FSWatcher;
   reloadTimer?: NodeJS.Timeout;
@@ -142,6 +148,7 @@ export async function startDaemon(options: {
     if (projects.has(project.path)) return;
     const state: ProjectState = {
       project,
+      source: await readWorkflow(project.path),
       worker: new ProjectWorker(project.path),
       view: { ...project, tickets: [] },
       reloads: 0,
@@ -168,6 +175,10 @@ export async function startDaemon(options: {
 
   /** Swaps in a worker on the saved workflow.ts; when it fails to load, the last good worker keeps running. */
   async function reload(state: ProjectState): Promise<void> {
+    // A save that leaves the text unchanged, or a stale event from before the watch began, reloads nothing.
+    const source = await readWorkflow(state.project.path);
+    if (source === state.source) return;
+    state.source = source;
     const attempt = ++state.reloads;
     const next = new ProjectWorker(state.project.path);
     try {

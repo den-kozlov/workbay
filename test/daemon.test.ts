@@ -164,7 +164,7 @@ setTimeout(() => process.exit(4), 100);
 });
 
 test("a project's own adapter is polled, and only a ticket with a new change key is viewed again", async () => {
-  const path = await stand.makeProject("zeta", [ticket("1", "Stays"), ticket("2", "Changes")]);
+  const path = await stand.makeProject("lambda", [ticket("1", "Stays"), ticket("2", "Changes")]);
   const fixture = fileURLToPath(new URL("./fixtures/viewed-source.ts", import.meta.url));
   await writeFile(
     join(path, ".workbay", "workflow.ts"),
@@ -182,9 +182,9 @@ export default defineWorkflow({ source: viewedSource(import.meta.dirname), state
   await sleep(200);
 
   assert.deepEqual((await views()).toSorted(), ["1", "2", "2"]);
-  const zeta = ((await stand.projects()) as { name: string; tickets: unknown[] }[]).find((p) => p.name === "zeta");
-  assert.deepEqual(zeta?.tickets, [
+  const lambda = ((await stand.projects()) as { name: string; tickets: unknown[] }[]).find((p) => p.name === "lambda");
+  assert.deepEqual(lambda?.tickets, [
     { id: "1", title: "Stays", stage: "none" },
     { id: "2", title: "Changes", stage: "done-soon" },
   ]);
->});
+});

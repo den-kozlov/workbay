@@ -47,7 +47,12 @@ export class ProjectWorker {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.child.send({ ...request, id });
+      // With a callback, a send to a child whose channel already closed rejects this call instead of an uncaught 'error'.
+      this.child.send({ ...request, id }, (error) => {
+        if (error === null) return;
+        this.pending.delete(id);
+        reject(error);
+      });
     });
   }
 
