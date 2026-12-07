@@ -144,6 +144,8 @@ interface ProjectState {
   settled: Set<string>;
   /** The running executor; it ends after a stop. */
   executor?: Promise<void>;
+  /** A start claimed before its preflight, so a second start at the same time is refused. */
+  starting?: boolean;
   /** The stop the operator asked for, while the executor winds down. */
   stop?: StopMode;
   /** Cuts the executor's agents on a hard stop. */
@@ -999,7 +1001,16 @@ export async function startDaemon(options: {
 
   /** Starts the project's executor after the preflight; its problems answer 422 and leave it stopped. */
   async function launchExecutor(state: ProjectState): Promise<void> {
-    if (state.executor !== undefined) throw new HttpError(409, `the executor of ${state.project.name} is already running`);
+    if (state.executor !== undefined || state.starting === true) throw new HttpError(409, `the executor of ${state.project.name} is already running`);
+    state.starting = true;
+    try {
+      await startExecutorChecked(state);
+    } finally {
+      state.starting = undefined;
+    }
+  }
+
+  async function startExecutorChecked(state: ProjectState): Promise<void> {
     const config = await state.worker.runConfig();
     if (config.executor === undefined) throw new HttpError(400, `the workflow of ${state.project.name} has no executor`);
     const problems = await preflight(state.project.path, config);
