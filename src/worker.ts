@@ -4,6 +4,7 @@ import { createJiti } from "jiti";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NewTicket, Ticket } from "./source.ts";
+import { applyPreStart, emitLifecycle, type LifecycleEvent, type LifecycleInfo, type PreStartInput } from "./plugin.ts";
 import { stageViews, type Workflow } from "./workflow.ts";
 
 export type RpcCall =
@@ -17,7 +18,10 @@ export type RpcCall =
   | { method: "comment"; ticketId: string; body: string }
   | { method: "edit"; ticketId: string; change: { title?: string; body?: string } }
   | { method: "create"; ticket: NewTicket }
-  | { method: "linkBlocker"; ticketId: string; blocker: string };
+  | { method: "linkBlocker"; ticketId: string; blocker: string }
+  | { method: "preStart"; input: PreStartInput }
+  | { method: "lifecycle"; event: LifecycleEvent; info: LifecycleInfo[LifecycleEvent] }
+  | { method: "header" };
 export type RpcRequest = RpcCall & { id: number };
 
 export type RpcResponse =
@@ -68,6 +72,12 @@ async function handle(request: RpcRequest): Promise<unknown> {
       const { roles, prompts, prepare, executor } = workflow;
       return { roles, prompts, prepare, executor };
     }
+    case "preStart":
+      return applyPreStart(workflow.plugins ?? [], request.input);
+    case "lifecycle":
+      return emitLifecycle(workflow.plugins ?? [], request.event, request.info as never);
+    case "header":
+      return Promise.all((workflow.plugins ?? []).filter((plugin) => plugin.header !== undefined).map(async (plugin) => ({ plugin: plugin.name, elements: await plugin.header!() })));
     case "comment":
       return workflow.source.comment(request.ticketId, request.body);
     case "edit":

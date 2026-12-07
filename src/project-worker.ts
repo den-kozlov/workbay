@@ -2,6 +2,7 @@ import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { RpcCall, WorkerMessage } from "./worker.ts";
 import type { NewTicket, Ticket, TicketSummary } from "./source.ts";
+import type { HeaderElement, LifecycleEvent, LifecycleInfo, PreStartInput, StartOptions } from "./plugin.ts";
 import type { RunConfig, StageView } from "./workflow.ts";
 
 export class ProjectWorker {
@@ -99,6 +100,19 @@ export class ProjectWorker {
 
   async linkBlocker(id: string, blocker: string): Promise<void> {
     await this.call({ method: "linkBlocker", ticketId: id, blocker });
+  }
+
+  preStart(input: PreStartInput): Promise<StartOptions & { note?: string }> {
+    return this.call({ method: "preStart", input }) as Promise<StartOptions & { note?: string }>;
+  }
+
+  /** The plugins' errors, as `plugin: message`. */
+  lifecycle<Event extends LifecycleEvent>(event: Event, info: LifecycleInfo[Event]): Promise<string[]> {
+    return this.call({ method: "lifecycle", event, info }) as Promise<string[]>;
+  }
+
+  header(): Promise<{ plugin: string; elements: HeaderElement[] }[]> {
+    return this.call({ method: "header" }) as Promise<{ plugin: string; elements: HeaderElement[] }[]>;
   }
 
   stop(): void {

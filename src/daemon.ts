@@ -8,14 +8,16 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { claudeAgentRunner, type AgentRunner, type Signal } from "./agent-runner.ts";
 import { isXtermAsset, page, sessionPage, xtermAsset } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
-import type { TicketSummary } from "./source.ts";
-import type { StageView } from "./workflow.ts";
+import type { Ticket, TicketSummary } from "./source.ts";
+import { roleFor, type Role, type RoleConfig, type StageView } from "./workflow.ts";
+import type { LifecycleEvent, LifecycleInfo } from "./plugin.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
 import { claudeAgentAdapter, hookEvents, launchSettings, projectSettings, titleOf, type AgentAdapter, type HookEvent, type Pty, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
+import { claudeUsage, limitedRunner, limitStops, resetMarginMs, type LimitSource, type LimitWindows } from "./limits.ts";
 import { OutOfScope, performTask, type RunScope, type TaskOperation } from "./tasks.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
@@ -200,10 +202,25 @@ export async function startDaemon(options: {
   runner?: AgentRunner;
   sandbox?: SandboxProvider;
   adapter?: AgentAdapter;
+  /** The Claude plan windows; by default the usage API of CLAUDE_CODE_OAUTH_TOKEN. */
+  limits?: LimitSource;
+  /** The slack after a window's reset before a waiting agent starts. */
+  limitMarginMs?: number;
   /** How long a session's PTY stays quiet before it counts as waiting, when no hook ever came. */
   quietMs?: number;
 }): Promise<Daemon> {
-  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100, idleMs = baseIdleMs, runner = claudeAgentRunner, adapter = claudeAgentAdapter, quietMs = 10_000 } = options;
+  const {
+    home,
+    port = 0,
+    pollMs = 5000,
+    reloadDebounceMs = 100,
+    idleMs = baseIdleMs,
+    runner = claudeAgentRunner,
+    adapter = claudeAgentAdapter,
+    quietMs = 10_000,
+    limits = claudeUsage(),
+    limitMarginMs = resetMarginMs,
+  } = options;
   const sandbox = options.sandbox ?? worktreeProvider(join(home, "worktrees"));
   const running = await runningDaemon(home);
   if (running !== undefined) throw new DaemonAlreadyRunning(running);
@@ -219,6 +236,18 @@ export async function startDaemon(options: {
   /** Ends the executors' waits on close. */
   const wakers = new Set<() => void>();
   let closed = false;
+  /** The last reading of the plan windows, for the header. */
+  let limitWindows: LimitWindows | undefined;
+  const agents = limitedRunner(runner, {
+    source: limits,
+    marginMs: limitMarginMs,
+    read: (windows) => (limitWindows = windows),
+    wait(ms, reason) {
+      broadcast({ type: "limits", event: "wait", waitMs: ms, reason });
+      return sleep(ms);
+    },
+    stopped: () => closed,
+  });
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => sendJson(response, 500, { error: String(error) }));
   });
@@ -316,6 +345,17 @@ export async function startDaemon(options: {
     return state;
   }
 
+  /** The UI header: the plan windows with their stops, and each project's plugin elements. */
+  async function header() {
+    const plugins = await Promise.all(
+      [...projects.values()].map(async (state) => {
+        const elements = await state.worker.header().catch(() => []);
+        return elements.map((entry) => ({ project: state.project.name, ...entry }));
+      }),
+    );
+    return { limits: limitWindows === undefined ? null : { ...limitWindows, stops: limitStops }, plugins: plugins.flat() };
+  }
+
   function startRun(state: ProjectState, ticket: string): { view: RunView; done: Promise<void> } {
     if (hasActiveRun(state.project.name, ticket)) throw new HttpError(409, `ticket ${ticket} already has a run`);
     const view: RunView = {
@@ -331,7 +371,10 @@ export async function startDaemon(options: {
     const publish = (event: RunEvent) => {
       store.record(event);
       if (event.type === "phase") view.phase = event.phase;
-      if (event.type === "agent-start") view.model = event.model;
+      if (event.type === "agent-start") {
+        view.model = event.model;
+        if (event.note !== undefined) view.note = event.note;
+      }
       broadcast({ type: "run-event", project: state.project.name, event });
     };
     runs.set(view.id, view);
@@ -442,15 +485,40 @@ export async function startDaemon(options: {
     const template = config.prompts?.plan;
     if (role === undefined) throw new Error("workflow.roles.planner is not set");
     if (template === undefined) throw new Error("workflow.prompts.plan is not set");
-    broadcast({ type: "executor", project: state.project.name, event: "plan", tickets: tickets.map((ticket) => ticket.id) });
-    const { output } = await runner.run({
+    const { note, ...options } = await startOptions(state, "planner", role, { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name });
+    broadcast({ type: "executor", project: state.project.name, event: "plan", tickets: tickets.map((ticket) => ticket.id), model: options.model, ...(note === undefined ? {} : { note }) });
+    const { output } = await agents.run({
       cwd: state.project.path,
       prompt: template.replaceAll("{{TICKETS}}", JSON.stringify(tickets)),
-      model: role.model,
-      ...(role.effort === undefined ? {} : { effort: role.effort }),
-      env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name },
+      ...options,
     });
     return output;
+  }
+
+  /** The role's model (by the ticket's label), effort and timeout, then each plugin's preStart. */
+  async function startOptions(state: ProjectState, name: Role, role: RoleConfig, env: Record<string, string>, ticket?: Ticket) {
+    const proposed = { ...roleFor(role, ticket?.labels ?? []), ...(role.timeoutMs === undefined ? {} : { timeoutMs: role.timeoutMs }), env };
+    const input = ticket === undefined ? {} : { ticket: { id: ticket.id, title: ticket.title, body: ticket.body, labels: ticket.labels } };
+    return state.worker.preStart({ role: name, ...input, proposed });
+  }
+
+  /** Waits `ms`, or less when the daemon closes. */
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        wakers.delete(wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
+      wakers.add(wake);
+    });
+  }
+
+  /** Tells the project's plugins; their errors go to the event stream, never into the run. */
+  async function lifecycle<Event extends LifecycleEvent>(state: ProjectState, event: Event, info: LifecycleInfo[Event]): Promise<void> {
+    const errors = await state.worker.lifecycle(event, info).catch((error: unknown) => [String(error)]);
+    for (const error of errors) broadcast({ type: "plugin-error", project: state.project.name, event, error });
   }
 
   function startExecutor(state: ProjectState): Promise<void> {
@@ -470,17 +538,10 @@ export async function startDaemon(options: {
         },
         idle(ms) {
           broadcast({ type: "executor", project, event: "idle", waitMs: ms });
-          return new Promise((resolve) => {
-            const wake = () => {
-              clearTimeout(timer);
-              wakers.delete(wake);
-              resolve();
-            };
-            const timer = setTimeout(wake, ms);
-            wakers.add(wake);
-          });
+          return sleep(ms);
         },
         stopped: () => closed,
+        lifecycle: (event, info) => lifecycle(state, event, info),
       },
       idleMs,
     );
@@ -564,15 +625,11 @@ export async function startDaemon(options: {
       store.update(run, { worktree: env.path, branch: env.branch });
 
       publish({ type: "phase", run, phase: "agent" });
-      publish({ type: "agent-start", run, role: view.role, model: role.model });
-      const outcome = await runner.run({
-        cwd: env.path,
-        prompt: template.replaceAll("{{TICKET}}", view.ticket),
-        model: role.model,
-        ...(role.effort === undefined ? {} : { effort: role.effort }),
-        env: { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket, WORKBAY_RUN: run },
-        mcpUrl: `${url}/api/runs/${run}/mcp`,
-      });
+      const ticket = await state.worker.viewTicket(view.ticket);
+      const agentEnv = { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket, WORKBAY_RUN: run };
+      const { note, ...options } = await startOptions(state, "implementer", role, agentEnv, ticket);
+      publish({ type: "agent-start", run, role: view.role, model: options.model, ...(note === undefined ? {} : { note }) });
+      const outcome = await agents.run({ cwd: env.path, prompt: template.replaceAll("{{TICKET}}", view.ticket), ...options, mcpUrl: `${url}/api/runs/${run}/mcp` });
       const { signal, question } = outcome;
       publish({ type: "agent-end", run, ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) });
 
@@ -587,6 +644,7 @@ export async function startDaemon(options: {
         ...(question === undefined ? {} : { question }),
         ...(outcome.sessionId === undefined ? {} : { session_id: outcome.sessionId }),
       });
+      if (signal === "COMPLETE") await lifecycle(state, "branchReady", { ticket: view.ticket, branch: env.branch });
       publish({ type: "run-end", run, status: view.status });
     } catch (error) {
       view.status = "failed";
@@ -746,6 +804,8 @@ export async function startDaemon(options: {
       const state = projectNamed(run.project);
       const scope = scopeOf(name, run.project);
       await serveMcp(request, response, (operation) => perform(state, operation, scope));
+    } else if (request.method === "GET" && path === "/api/header") {
+      json(200, await header());
     } else if (request.method === "GET" && path === "/api/runs") {
       json(200, [...runs.values()]);
     } else if (request.method === "POST" && path === "/api/hooks") {

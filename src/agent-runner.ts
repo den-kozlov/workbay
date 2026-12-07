@@ -9,6 +9,8 @@ export interface AgentRun {
   prompt: string;
   model: string;
   effort?: EffortLevel;
+  /** The run is cut after this long. */
+  timeoutMs?: number;
   /** Added to the agent's environment: WORKBAY_PROJECT and WORKBAY_TICKET let `workbay task …` find its ticket. */
   env: Record<string, string>;
   /** The daemon MCP server of this run, with the operations of `workbay task …`; the planner has none. */
@@ -39,26 +41,33 @@ export function signalOf(output: string): Pick<AgentOutcome, "signal" | "questio
 
 /** Runs Claude Code through the Agent SDK; the worktree is the agent's whole world, so permissions are bypassed (D9). */
 export const claudeAgentRunner: AgentRunner = {
-  async run({ cwd, prompt, model, effort, env, mcpUrl }) {
+  async run({ cwd, prompt, model, effort, timeoutMs, env, mcpUrl }) {
     let output = "";
     let sessionId: string | undefined;
-    for await (const message of query({
-      prompt,
-      options: {
-        cwd,
-        model,
-        ...(effort === undefined ? {} : { effort }),
-        env: { ...process.env, ...env },
-        ...(mcpUrl === undefined ? {} : { mcpServers: { workbay: { type: "http", url: mcpUrl } } }),
-        permissionMode: "bypassPermissions",
-        allowDangerouslySkipPermissions: true,
-      },
-    })) {
-      sessionId = message.session_id;
-      if (message.type === "result") {
-        if (message.subtype !== "success") throw new Error(`agent run failed: ${message.subtype}`);
-        output = message.result;
+    const abortController = new AbortController();
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => abortController.abort(new Error(`the agent ran past ${timeoutMs} ms`)), timeoutMs);
+    try {
+      for await (const message of query({
+        prompt,
+        options: {
+          abortController,
+          cwd,
+          model,
+          ...(effort === undefined ? {} : { effort }),
+          env: { ...process.env, ...env },
+          ...(mcpUrl === undefined ? {} : { mcpServers: { workbay: { type: "http", url: mcpUrl } } }),
+          permissionMode: "bypassPermissions",
+          allowDangerouslySkipPermissions: true,
+        },
+      })) {
+        sessionId = message.session_id;
+        if (message.type === "result") {
+          if (message.subtype !== "success") throw new Error(`agent run failed: ${message.subtype}`);
+          output = message.result;
+        }
       }
+    } finally {
+      clearTimeout(timer);
     }
     return { output, ...signalOf(output), ...(sessionId === undefined ? {} : { sessionId }) };
   },
