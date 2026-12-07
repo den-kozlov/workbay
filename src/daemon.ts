@@ -998,7 +998,7 @@ export async function startDaemon(options: {
   }
 
   /** Starts the project's executor after the preflight; its problems answer 422 and leave it stopped. */
-  async function launch(state: ProjectState): Promise<void> {
+  async function launchExecutor(state: ProjectState): Promise<void> {
     if (state.executor !== undefined) throw new HttpError(409, `the executor of ${state.project.name} is already running`);
     const config = await state.worker.runConfig();
     if (config.executor === undefined) throw new HttpError(400, `the workflow of ${state.project.name} has no executor`);
@@ -1106,7 +1106,7 @@ export async function startDaemon(options: {
       await serveMcp(request, response, (operation) => perform(state, operation, scope));
     } else if (request.method === "POST" && api === "api" && collection === "projects" && name !== undefined && kind === "executor" && rest.length === 1) {
       const state = projectNamed(name);
-      if (rest[0] === "start") await launch(state);
+      if (rest[0] === "start") await launchExecutor(state);
       else if (rest[0] === "stop") {
         const mode = stringField(await readBody(request), "mode");
         if (mode !== "soft" && mode !== "hard") throw new HttpError(400, "body.mode must be soft or hard");
