@@ -21,6 +21,11 @@ export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][]; i
   const ref = (issue: GhIssue): GhLinked => ({ number: issue.number, state: issue.state });
   // A blocker's state as gh reports it now, the seed's when the store lacks the issue.
   const fresh = (links: GhLinked[]) => links.map((link) => ({ ...link, state: issues.get(String(link.number))?.state ?? link.state }));
+  // The relations `list` and `view` both report, derived from the store at the call.
+  const relations = (issue: GhIssue) => ({
+    subIssuesSummary: { total: issue.subIssues.nodes.length },
+    blockedBy: { nodes: fresh(issue.blockedBy.nodes) },
+  });
   const touch = (issue: GhIssue) => (issue.updatedAt = tick());
   const setParent = (child: GhIssue, parent: GhIssue) => {
     child.parent = ref(parent);
@@ -35,26 +40,19 @@ export function fakeGh(seed: GhIssue[] = []): { run: RunGh; calls: string[][]; i
     switch (command) {
       case "list":
         return JSON.stringify(
-          [...issues.values()].map(({ number, title, labels, state, assignees, updatedAt, parent, subIssues, blockedBy }) => ({
-            number,
-            title,
-            labels,
-            state,
-            assignees,
-            updatedAt,
-            parent,
-            subIssuesSummary: { total: subIssues.nodes.length },
-            blockedBy: { nodes: fresh(blockedBy.nodes) },
+          [...issues.values()].map((issue) => ({
+            number: issue.number,
+            title: issue.title,
+            labels: issue.labels,
+            state: issue.state,
+            assignees: issue.assignees,
+            updatedAt: issue.updatedAt,
+            parent: issue.parent,
+            ...relations(issue),
           })),
         );
-      case "view": {
-        const issue = get(id);
-        return JSON.stringify({
-          ...issue,
-          subIssuesSummary: { total: issue.subIssues.nodes.length },
-          blockedBy: { nodes: fresh(issue.blockedBy.nodes) },
-        });
-      }
+      case "view":
+        return JSON.stringify({ ...get(id), ...relations(get(id)) });
       case "edit": {
         const issue = get(id);
         const removed = options(args, "--remove-label");

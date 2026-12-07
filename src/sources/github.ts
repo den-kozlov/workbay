@@ -2,8 +2,9 @@
 //
 // Flags and JSON follow gh 2.94+: `gh issue view --json parent,subIssues,
 // blockedBy,blocking` and `gh issue create --parent/--blocked-by`. `list` is
-// the cheap poll; the relations cost a GraphQL query each, so `view` loads
-// them and the daemon calls it only for a new `changeKey` (D15).
+// the cheap poll: it asks only the parent, the sub-issue total and the blockers,
+// enough for the `changeKey`. The full relations cost a GraphQL query each, so
+// `view` loads them and the daemon calls it only for a new `changeKey` (D15).
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { allCapabilities, hashOf, type Ticket, type TicketSummary, type TaskSource } from "../source.ts";
