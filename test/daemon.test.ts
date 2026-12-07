@@ -130,7 +130,7 @@ export default defineWorkflow({ source: memory([]), stateOf: 42 });
   assert.deepEqual(eta?.tickets, [{ id: "1", title: "One", stage: "good-x" }]);
 
   await writeFile(file, "export default {{{ syntax");
-  eta = await until(viewOf("eta"), (view) => !/stateOf/.test(view?.configError ?? "stateOf"));
+  eta = await until(viewOf("eta"), (view) => view?.configError !== undefined && !view.configError.includes("stateOf"));
   assert.ok(eta?.configError);
   assert.deepEqual(eta?.tickets, [{ id: "1", title: "One", stage: "good-x" }]);
 

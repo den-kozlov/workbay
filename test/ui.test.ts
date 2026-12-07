@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { after, before, test } from "node:test";
-import { chromium, type Browser } from "playwright";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { chromium, type Browser } from "playwright";
 import { startStand, ticket, type Stand } from "./stand.ts";
 
 let stand: Stand;

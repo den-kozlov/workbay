@@ -119,7 +119,7 @@ export async function startDaemon(options: {
 
   async function open(project: Project): Promise<void> {
     if (projects.has(project.path)) return;
-    const state = { project, worker: new ProjectWorker(project.path), view: { ...project, tickets: [] }, reloads: 0 };
+    const state: ProjectState = { project, worker: new ProjectWorker(project.path), view: { ...project, tickets: [] }, reloads: 0 };
     projects.set(project.path, state);
     watchWorkflow(state);
     await refresh(state);
@@ -139,18 +139,18 @@ export async function startDaemon(options: {
 
   /** Swaps in a worker on the saved workflow.ts; when it fails to load, the last good worker keeps running. */
   async function reload(state: ProjectState): Promise<void> {
-    const reload = ++state.reloads;
+    const attempt = ++state.reloads;
     const next = new ProjectWorker(state.project.path);
     try {
       await next.loaded();
     } catch (error) {
       next.stop();
-      if (reload !== state.reloads) return;
+      if (attempt !== state.reloads) return;
       state.configError = (error as Error).message;
       return refresh(state);
     }
     // A later save started its own reload while this one loaded: that one wins.
-    if (reload !== state.reloads || closed) return next.stop();
+    if (attempt !== state.reloads || closed) return next.stop();
     const previous = state.worker;
     state.worker = next;
     state.configError = undefined;
