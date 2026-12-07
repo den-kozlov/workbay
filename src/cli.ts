@@ -3,10 +3,12 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { DaemonAlreadyRunning, runningDaemon, startDaemon } from "./daemon.ts";
 import { workbayHome } from "./home.ts";
+import { init, InitError } from "./init.ts";
 import { addProject, listProjects } from "./registry.ts";
 import type { Ticket } from "./source.ts";
 
 const usage = `Usage:
+  workbay init [<path>] [--template <name>] [--repo <owner/name>] [--force]
   workbay daemon [--port <n>]
   workbay project add <path>
   workbay project list
@@ -99,6 +101,19 @@ async function task(home: string, args: string[]): Promise<number> {
 async function main(args: string[]): Promise<number> {
   const home = workbayHome();
   const [command, subcommand, argument] = args;
+
+  if (command === "init") {
+    try {
+      const path = resolve(subcommand === undefined || subcommand.startsWith("--") ? "." : subcommand);
+      const written = await init({ path, template: flag(args, "--template"), repo: flag(args, "--repo"), force: args.includes("--force") });
+      for (const file of written) console.log(`wrote ${file}`);
+      return 0;
+    } catch (error) {
+      if (!(error instanceof InitError || error instanceof UsageError)) throw error;
+      console.error(error.message);
+      return 1;
+    }
+  }
 
   if (command === "daemon") {
     const portFlag = args.indexOf("--port");
