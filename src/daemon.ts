@@ -335,7 +335,6 @@ export async function startDaemon(options: {
   const scopes = new Map<string, RunScope>();
   /** Ends the executors' waits on close and on a stop. */
   const wakers = new Set<() => void>();
-  /** Follow-up items the operator cleared from the inbox. */
   let closed = false;
   /** The last reading of the plan windows, for the header. */
   let limitWindows: LimitWindows | undefined;
@@ -869,8 +868,8 @@ export async function startDaemon(options: {
     // A project without a database yet has no failures and no dismissals; reading the inbox does not create one.
     const store = state.store ?? (existsSync(databaseOf(state.project.path)) ? storeOf(state) : undefined);
     for (const failed of store?.failures() ?? []) {
-      const url = failed.mode === "pty" ? `/sessions/${failed.id}` : undefined;
-      items.push(withTicket({ id: `failure:${failed.id}`, kind: "failure", ticket: failed.ticket, reason: failed.error, since: failed.since, ...(url === undefined ? {} : { url }) }));
+      const url = failed.mode === "pty" ? { url: `/sessions/${failed.id}` } : {};
+      items.push(withTicket({ id: `failure:${failed.id}`, kind: "failure", ticket: failed.ticket, reason: failed.error, since: failed.since, ...url }));
     }
     for (const [ticket, { fixRuns, since }] of state.looping) {
       items.push(withTicket({ id: `loop:${project}:${ticket}`, kind: "loop", ticket, reason: `${fixRuns} fix runs; the executor leaves it to you`, since }));
