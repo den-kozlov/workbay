@@ -457,7 +457,11 @@ export async function startDaemon(options: {
 
   async function routeTask(state: ProjectState, method: string, rest: string[], request: IncomingMessage): Promise<[number, unknown]> {
     const header = request.headers["x-workbay-run"];
-    const scope = scopeOf(typeof header === "string" ? header : undefined);
+    const run = typeof header === "string" ? header : undefined;
+    const scope = scopeOf(run);
+    if (run !== undefined && runs.get(run)?.project !== state.project.name) {
+      throw new HttpError(403, `run ${run} works on another project than ${state.project.name}`);
+    }
     const [id, sub] = rest;
     if (method === "POST" && id === undefined) {
       const body = await readBody(request);
