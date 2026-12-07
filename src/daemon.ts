@@ -16,14 +16,14 @@ import type { LifecycleEvent, LifecycleInfo } from "./plugin.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { databaseOf, RunStore, type HistoryEntry, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { branchOf, worktreeProvider, type Env, type SandboxProvider } from "./sandbox.ts";
-import { defaultPriority, inboxOrder, type InboxItem, type InboxSection } from "./inbox.ts";
+import { defaultPriority, inboxOrder, type AnswerRoute, type InboxItem, type InboxSection, type Question } from "./inbox.ts";
 import { claudeAgentAdapter, hookEvents, launchSettings, MalformedSettings, projectSettings, titleOf, type AgentAdapter, type ClaudeSettings, type HookEvent, type Pty, type PtySpawn, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
 import { claudeUsage, limitedRunner, limitStops, resetMarginMs, type LimitSource, type LimitWindows } from "./limits.ts";
 import { preflight as runPreflight, takeLock } from "./preflight.ts";
 import { hasPlan, noPlanFlag, planText, verificationPlanOf, type ReportItem, type VerificationPlan } from "./verification.ts";
-import { OutOfScope, performTask, type RunScope, type TaskOperation } from "./tasks.ts";
+import { OutOfScope, performTask, shortQuestion, type RunScope, type TaskOperation } from "./tasks.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
 export interface TicketView {
@@ -158,6 +158,10 @@ interface ProjectState {
   problems?: string[];
   /** Failed runs and sessions by inbox item id, until a new run, a resume or the operator clears them. */
   failures: Map<string, Failure>;
+  /** The open question of each ticket, by ticket id, until the operator answers it. */
+  questions: Map<string, Question & { since: string }>;
+  /** The question and the operator's answer, by ticket id, for the brief of the ticket's next run. */
+  answers: Map<string, string>;
 }
 
 /** An inbox item of a failure, before the daemon adds the ticket's title and blocking count. */
@@ -197,6 +201,12 @@ function stringField(body: Record<string, unknown>, name: string): string {
 
 function optionalString(body: Record<string, unknown>, name: string): string | undefined {
   return body[name] === undefined ? undefined : stringField(body, name);
+}
+
+function stringList(body: Record<string, unknown>, name: string): string[] {
+  const value = body[name] ?? [];
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) throw new HttpError(400, `body.${name} must be a list of strings`);
+  return value;
 }
 
 /** A session: its PTY while it runs, every byte it wrote (so a reopened tab shows the same screen) and its open tabs. */
@@ -259,12 +269,12 @@ export function verdictOf(output: string): { sound: boolean; note: string } {
   return { sound: verdict === "sound", note: note ?? "" };
 }
 
-/** Commits what an interrupted run left in its worktree, so the branch keeps it; nothing to commit is no error. */
-async function commitWip(path: string, run: string): Promise<void> {
+/** Commits what a run left in its worktree, so the branch keeps it; nothing to commit is no error. */
+async function commitWip(path: string, message: string): Promise<void> {
   const { stdout } = await execFileAsync("git", ["status", "--porcelain"], { cwd: path });
   if (stdout.trim() === "") return;
   await execFileAsync("git", ["add", "-A"], { cwd: path });
-  await execFileAsync("git", ["commit", "-q", "--no-verify", "-m", `WIP: interrupted run ${run}`], { cwd: path });
+  await execFileAsync("git", ["commit", "-q", "--no-verify", "-m", message], { cwd: path });
 }
 
 function statusOf(signal: Signal | undefined): RunStatus {
@@ -819,10 +829,22 @@ export async function startDaemon(options: {
       title: byId.get(item.ticket)?.title ?? "",
       blocking: (byId.get(item.ticket)?.blocking ?? []).filter((id) => byId.get(id)?.state !== "closed").length,
     });
+    const parentsOf = (ticket: string): { id: string; title: string }[] => {
+      const parents = [];
+      const seen = new Set([ticket]);
+      for (let id = byId.get(ticket)?.parent; id !== undefined && !seen.has(id); id = byId.get(id)?.parent) {
+        seen.add(id);
+        parents.push({ id, title: byId.get(id)?.title ?? "" });
+      }
+      return parents;
+    };
     const items: InboxItem[] = [];
     for (const { view } of sessions.values()) {
       if (view.project !== project || view.status !== "running" || !view.waiting) continue;
       items.push(withTicket({ id: `waiting:${view.id}`, kind: "waiting", ticket: view.ticket, reason: view.lastMessage ?? "waits for input", url: view.url, since: view.startedAt }));
+    }
+    for (const [ticket, { since, ...question }] of state.questions) {
+      items.push({ ...withTicket({ id: `question:${project}:${ticket}`, kind: "question", ticket, reason: question.question, since }), question, parents: parentsOf(ticket) });
     }
     for (const failure of state.failures.values()) items.push(withTicket({ kind: "failure", ...failure }));
     for (const view of state.view.tickets) {
@@ -833,6 +855,48 @@ export async function startDaemon(options: {
     // A workflow that fails to load still has an inbox, in the default order.
     const priorities = await state.worker.priority(items).catch(() => items.map(defaultPriority));
     return { project, items: inboxOrder(items, priorities) };
+  }
+
+  function ask(state: ProjectState, ticket: string, question: Question): void {
+    state.questions.set(ticket, { ...question, since: new Date().toISOString() });
+    broadcast({ type: "inbox-changed" });
+  }
+
+  /**
+   * A run that asked the human: its work goes on the branch as WIP, and the ticket to the human stage.
+   * Gives why the ticket could not move, e.g. a workflow without `transition`; the question stands either way.
+   */
+  async function handToHuman(state: ProjectState, path: string, run: string, ticket: string, signalQuestion: string | undefined): Promise<string | undefined> {
+    if (!state.questions.has(ticket)) {
+      const question: Question = { question: signalQuestion ?? "the run ended with NEEDS-HUMAN", steps: [], options: [] };
+      await state.worker.comment(ticket, shortQuestion(question));
+      ask(state, ticket, question);
+    }
+    await commitWip(path, `WIP: run ${run} asked the human`);
+    const { executor } = await state.worker.runConfig();
+    try {
+      await state.worker.transition(ticket, executor?.human ?? "ready-for-human");
+      return undefined;
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+
+  /** The operator's answer: a comment in the tracker, the brief of the ticket's next run, and the ticket to the agents or to triage. */
+  async function answer(id: string, text: string, to: AnswerRoute): Promise<void> {
+    const [, project, ticket] = /^question:([^:]+):(.+)$/.exec(id) ?? [];
+    const state = [...projects.values()].find((candidate) => candidate.project.name === project);
+    const question = ticket === undefined ? undefined : state?.questions.get(ticket);
+    if (state === undefined || ticket === undefined || question === undefined) throw new HttpError(404, `no question ${id}`);
+    const { executor } = await state.worker.runConfig();
+    await state.worker.comment(ticket, `**Answer:** ${text}`);
+    await state.worker.transition(ticket, to === "agent" ? (executor?.ready ?? "ready-for-agent") : (executor?.triage ?? "needs-triage"));
+    state.questions.delete(ticket);
+    state.answers.set(ticket, `## The operator's answer\n\nYou asked: ${question.question}\n\nThe operator answered: ${text}`);
+    state.settled.delete(ticket);
+    broadcast({ type: "inbox-changed" });
+    await state.polling;
+    await refresh(state);
   }
 
   /** The operator cleared a failure or a follow-up; a waiting session clears only when it gets input. */
@@ -974,7 +1038,10 @@ export async function startDaemon(options: {
       const agentEnv = { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket, WORKBAY_RUN: run };
       const { note, ...options } = await startOptions(state, "implementer", role, agentEnv, ticket);
       publish({ type: "agent-start", run, role: view.role, model: options.model, ...(note === undefined ? {} : { note }) });
-      const prompt = template.replaceAll("{{TICKET}}", view.ticket).replaceAll("{{VERIFICATION}}", planText(plan));
+      const answer = state.answers.get(view.ticket);
+      state.answers.delete(view.ticket);
+      const brief = template.replaceAll("{{TICKET}}", view.ticket).replaceAll("{{VERIFICATION}}", planText(plan));
+      const prompt = answer === undefined ? brief : `${brief}\n\n${answer}`;
       const outcome = await agents.run({ cwd: env.path, prompt, ...options, mcpUrl: `${url}/api/runs/${run}/mcp`, ...(stopSignal === undefined ? {} : { signal: stopSignal }) });
       const { signal, question } = outcome;
       const ending: Ending = { ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) };
@@ -982,6 +1049,10 @@ export async function startDaemon(options: {
 
       const artifacts = await env.collect(outcome);
       publish({ type: "agent-commits", run, commits: artifacts.commits });
+      if (signal === "NEEDS-HUMAN" || state.questions.has(view.ticket)) {
+        const moved = await handToHuman(state, env.path, run, view.ticket, question);
+        if (moved !== undefined) publish({ type: "flag", run, flag: `not moved to the human: ${moved}` });
+      }
       view.status = statusOf(signal);
       store.update(run, {
         status: view.status,
@@ -1000,7 +1071,7 @@ export async function startDaemon(options: {
       // The worktree stays; the work the run left in it goes on its branch for the operator to pick up.
       if (env !== undefined) {
         try {
-          await commitWip(env.path, run);
+          await commitWip(env.path, `WIP: interrupted run ${run}`);
         } catch (wip) {
           message += `; the WIP commit failed: ${(wip as Error).message}`;
         }
@@ -1022,13 +1093,20 @@ export async function startDaemon(options: {
     return scope;
   }
 
+  /** Both roads of the agent, the CLI and the MCP server, land here, so a question reaches the inbox from either. */
   async function perform(state: ProjectState, operation: TaskOperation, scope: RunScope | undefined): Promise<unknown> {
+    let result: unknown;
     try {
-      return await performTask(state.worker, operation, scope);
+      result = await performTask(state.worker, operation, scope);
     } catch (error) {
       if (error instanceof OutOfScope) throw new HttpError(403, error.message);
       throw error;
     }
+    if (operation.op === "needs-human") {
+      const { op, id, ...question } = operation;
+      ask(state, id, question);
+    }
+    return result;
   }
 
   async function routeTask(state: ProjectState, method: string, rest: string[], request: IncomingMessage): Promise<[number, unknown]> {
@@ -1061,7 +1139,16 @@ export async function startDaemon(options: {
     } else if (method === "POST" && sub === "blockers") {
       operation = { op: "block", id, blocker: stringField(await readBody(request), "blocker") };
     } else if (method === "POST" && sub === "needs-human") {
-      operation = { op: "needs-human", id, question: stringField(await readBody(request), "question") };
+      const body = await readBody(request);
+      const recommended = optionalString(body, "recommended");
+      operation = {
+        op: "needs-human",
+        id,
+        question: stringField(body, "question"),
+        steps: stringList(body, "steps"),
+        options: stringList(body, "options"),
+        ...(recommended === undefined ? {} : { recommended }),
+      };
     } else {
       throw new HttpError(404, "not found");
     }
@@ -1083,6 +1170,8 @@ export async function startDaemon(options: {
       stages: {},
       settled: new Set(),
       failures: new Map(),
+      questions: new Map(),
+      answers: new Map(),
     };
     projects.set(project.path, state);
     await restoreSessions(state);
@@ -1243,6 +1332,12 @@ export async function startDaemon(options: {
       json(200, await inbox());
     } else if (request.method === "POST" && api === "api" && collection === "inbox" && name !== undefined && kind === "dismiss" && rest.length === 0) {
       dismiss(name);
+      json(200, {});
+    } else if (request.method === "POST" && api === "api" && collection === "inbox" && name !== undefined && kind === "answer" && rest.length === 0) {
+      const body = await readBody(request);
+      const to = body.to;
+      if (to !== "agent" && to !== "triage") throw new HttpError(400, 'body.to must be "agent" or "triage"');
+      await answer(name, stringField(body, "answer"), to);
       json(200, {});
     } else if (request.method === "GET" && path === "/api/runs") {
       json(200, [...runs.values()]);

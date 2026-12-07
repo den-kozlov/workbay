@@ -1,6 +1,7 @@
 // The agent's tracker operations (D: "Agent task CLI + MCP"). `workbay task …`
 // and the daemon MCP server both land here, so both roads write the same thing.
 import type { ProjectWorker } from "./project-worker.ts";
+import type { Question } from "./inbox.ts";
 import type { Ticket } from "./source.ts";
 
 export type TaskOperation =
@@ -9,7 +10,7 @@ export type TaskOperation =
   | { op: "edit"; id: string; title?: string; body?: string }
   | { op: "create"; title: string; body: string; parent?: string; followUpOf?: string }
   | { op: "block"; id: string; blocker: string }
-  | { op: "needs-human"; id: string; question: string };
+  | ({ op: "needs-human"; id: string } & Question);
 
 /** What a run may write to: its own ticket and the follow-ups it created. Reads are open, as the agent reads the parent and blockers. */
 export interface RunScope {
@@ -50,6 +51,12 @@ export async function performTask(worker: ProjectWorker, operation: TaskOperatio
     case "block":
       return worker.linkBlocker(operation.id, operation.blocker);
     case "needs-human":
-      return worker.comment(operation.id, `**Needs human:** ${operation.question}`);
+      return worker.comment(operation.id, shortQuestion(operation));
   }
+}
+
+/** The tracker's short form of a question: the question and the options; the steps stay in the daemon. */
+export function shortQuestion({ question, options, recommended }: Question): string {
+  const choices = options.map((option) => (option === recommended ? `${option} (recommended)` : option));
+  return choices.length === 0 ? `**Needs human:** ${question}` : `**Needs human:** ${question}\nOptions: ${choices.join(" / ")}`;
 }

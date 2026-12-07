@@ -73,6 +73,10 @@ export interface Workflow {
 export interface ExecutorConfig {
   /** The stage whose tickets are ready for agents (when no open ticket blocks them). */
   ready: string;
+  /** The stage of a ticket whose run asked the human; `ready-for-human` by default. */
+  human?: string;
+  /** The stage the operator's answer sends a ticket to triage with; `needs-triage` by default. */
+  triage?: string;
   /** Implementer agents at once; 3 by default. */
   parallelism?: number;
   /** Planner attempts per iteration; 3 by default. */
@@ -134,6 +138,8 @@ const workflowSchema = z
     executor: z
       .strictObject({
         ready: z.string(),
+        human: z.string().optional(),
+        triage: z.string().optional(),
         parallelism: z.number().int().positive().optional(),
         maxPlannerFailures: z.number().int().positive().optional(),
       })

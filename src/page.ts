@@ -70,6 +70,9 @@ button:hover{border-color:var(--accent)}
 .inbox .item{display:block;width:100%;text-align:left;margin-bottom:4px;padding:4px 8px}
 .inbox .item .what{font:12px var(--mono);color:var(--muted)}
 .inbox .item.waiting .what{color:var(--wait);font-weight:600}.inbox .item.failure .what{color:var(--bad)}
+.inbox .card{border:1px solid var(--line,#ccc);border-radius:4px;padding:6px 8px;margin-bottom:6px;font-size:12px}
+.inbox .card .what{color:var(--wait);font-weight:600}.inbox .card ol,.inbox .card .parents{color:var(--muted);margin:4px 0}
+.inbox .card .options button.rec{font-weight:600}.inbox .card textarea{width:100%;box-sizing:border-box}
 .inbox .none{font-size:12px;color:var(--muted)}
 .kids{margin-left:22px;border-left:1px dashed var(--line);padding-left:6px}
 </style>
@@ -323,6 +326,10 @@ function drawInbox() {
     heading.append(dot, el("span", "", project));
     section.append(heading);
     for (const item of items) {
+      if (item.kind === "question") {
+        section.append(questionCard(project, item));
+        continue;
+      }
       const button = el("button", "item " + item.kind);
       button.dataset.id = item.id;
       button.title = item.reason;
@@ -337,6 +344,40 @@ function drawInbox() {
     }
     inboxPanel.append(section);
   }
+}
+
+/** A question of an AFK run: the operator picks an option or writes, then sends it back to the agent or to triage. */
+function questionCard(project, item) {
+  const { question, steps, options, recommended } = item.question;
+  const card = el("div", "card question");
+  card.dataset.id = item.id;
+  card.append(el("div", "", project + " · #" + item.ticket + " " + item.title));
+  if (item.parents.length > 0) card.append(el("div", "parents", item.parents.map((parent) => "#" + parent.id + " " + parent.title).join(" ← ")));
+  card.append(el("div", "what", question));
+  if (steps.length > 0) {
+    const list = el("ol", "steps");
+    for (const step of steps) list.append(el("li", "", step));
+    card.append(list);
+  }
+  const text = el("textarea");
+  text.rows = 2;
+  text.placeholder = "Your answer";
+  const choices = el("div", "options");
+  for (const option of options) {
+    const button = el("button", option === recommended ? "rec" : "", option === recommended ? option + " (recommended)" : option);
+    button.addEventListener("click", () => (text.value = option));
+    choices.append(button);
+  }
+  const send = (to) => async () => {
+    if (text.value.trim() === "") return text.focus();
+    await fetch("/api/inbox/" + encodeURIComponent(item.id) + "/answer", { method: "POST", body: JSON.stringify({ answer: text.value, to }) });
+  };
+  const agent = el("button", "to-agent", "Return to agent");
+  agent.addEventListener("click", send("agent"));
+  const triage = el("button", "to-triage", "Back to triage");
+  triage.addEventListener("click", send("triage"));
+  card.append(choices, text, agent, triage);
+  return card;
 }
 
 function draw() {

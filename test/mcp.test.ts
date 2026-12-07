@@ -11,6 +11,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
+import type { InboxSection } from "../src/inbox.ts";
 import type { Ticket } from "../src/source.ts";
 import { makeHome } from "./stand.ts";
 
@@ -185,6 +186,9 @@ test("the CLI and the MCP server give the same tracker result, and both reject w
   });
   assert.deepEqual(await result(byMcp), cliResult);
   assert.deepEqual((await view(runner.outsider)).comments, []);
+  const sections = (await (await fetch(`${daemon.url}/api/inbox`)).json()) as InboxSection[];
+  const asked = sections.flatMap((section) => section.items).filter((item) => item.kind === "question").map((item) => item.ticket);
+  assert.deepEqual(asked.sort(), [byCli, byMcp].sort());
 });
 
 test("a run hands its agent the daemon MCP server; the endpoint closes with the run", async () => {

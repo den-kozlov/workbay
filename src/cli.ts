@@ -17,7 +17,7 @@ const usage = `Usage:
   workbay task edit <id> [--title <text>] [--body <text> | --body-file <file>]
   workbay task create --title <text> (--body <text> | --body-file <file>) [--parent <id>] [--follow-up-of <id>]
   workbay task block <id> <blocker>
-  workbay task needs-human <id> (--body <text> | --body-file <file>)
+  workbay task needs-human <id> (--body <text> | --body-file <file>) [--step <text>]... [--option <text>]... [--recommend <text>]
 The project is --project <name>, or WORKBAY_PROJECT, which a run sets for its agent.
 In a run, WORKBAY_RUN limits writes to the run's ticket and the tickets it creates.`;
 
@@ -29,6 +29,11 @@ function flag(args: string[], name: string): string | undefined {
   const value = args[at + 1];
   if (value === undefined) throw new UsageError(`${name} needs a value`);
   return value;
+}
+
+/** Every value of a flag given more than once. */
+function flags(args: string[], name: string): string[] {
+  return args.flatMap((arg, at) => (arg === name ? [flag(args.slice(at), name)!] : []));
 }
 
 async function bodyOf(args: string[]): Promise<string | undefined> {
@@ -96,7 +101,9 @@ async function task(home: string, args: string[]): Promise<number> {
   } else if (subcommand === "needs-human") {
     const question = await bodyOf(args);
     if (question === undefined) throw new UsageError("task needs-human needs --body or --body-file");
-    await call("POST", `/${ticketId(id)}/needs-human`, { question });
+    const steps = flags(args, "--step");
+    const options = flags(args, "--option");
+    await call("POST", `/${ticketId(id)}/needs-human`, { question, steps, options, recommended: flag(args, "--recommend") });
   } else {
     throw new UsageError(`unknown task command: ${subcommand}`);
   }
