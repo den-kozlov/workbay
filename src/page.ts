@@ -449,11 +449,28 @@ function drawPanel(context) {
   });
   comments.append(field, post);
 
+  const history = el("section", "history");
+  history.append(el("h2", "", "History"));
+  for (const entry of context.history) {
+    const times = entry.startedAt + (entry.endedAt ? " → " + entry.endedAt : "");
+    history.append(el("div", "entry", [entry.kind, entry.type, entry.status, times].join(" · ")));
+  }
+
   const heading = el("h1");
   heading.append(el("span", "num", "#" + ticket.id + " "), el("span", "title", ticket.title));
+  const resume = el("button", "resume", "Resume");
+  resume.hidden = session.status === "running";
+  resume.addEventListener("click", async () => {
+    resume.disabled = true;
+    const response = await fetch("/api/sessions/" + encodeURIComponent(id) + "/resume", { method: "POST" });
+    resume.disabled = false;
+    if (!response.ok) return alert((await response.json()).error);
+    loadPanel();
+  });
   panel.replaceChildren(
     el("h2", "", "What we are doing here"),
     doing,
+    resume,
     links("chain", "Parents", context.parents),
     heading,
     el("span", "pill stage", ticket.stage),
@@ -463,6 +480,7 @@ function drawPanel(context) {
     links("blocked-by", "Blocked by", context.blockedBy),
     links("blocking", "Blocks", context.blocking),
     comments,
+    history,
   );
 }
 

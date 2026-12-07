@@ -9,6 +9,8 @@ export interface PtySpawn {
   sessionId: string;
   /** The launch settings: the project's hooks merged with Workbay's. */
   settings: ClaudeSettings;
+  /** Continue the agent's conversation `sessionId` (`claude --resume`) instead of starting it. */
+  resume?: boolean;
   /** The opening prompt: any text, a slash command or not. */
   prompt?: string;
   model?: string;
@@ -104,9 +106,9 @@ export function launchSettings(project: ClaudeSettings, hookUrl: string): Claude
 
 /** Claude Code in a node-pty terminal. */
 export const claudeAgentAdapter: AgentAdapter = {
-  spawn({ cwd, sessionId, settings, prompt, model, env }) {
+  spawn({ cwd, sessionId, resume, settings, prompt, model, env }) {
     const args = [
-      "--session-id",
+      resume === true ? "--resume" : "--session-id",
       sessionId,
       "--settings",
       JSON.stringify(settings),

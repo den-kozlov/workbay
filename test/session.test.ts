@@ -6,48 +6,9 @@ import { after, before, test } from "node:test";
 import { chromium } from "playwright";
 import { WebSocket } from "ws";
 import { startDaemon, type Daemon, type TicketView } from "../src/daemon.ts";
-import { launchSettings, projectSettings, type AgentAdapter, type Pty, type PtySpawn, type SessionView } from "../src/sessions.ts";
+import { launchSettings, projectSettings, type SessionView } from "../src/sessions.ts";
+import { FakeAdapter } from "./fake-pty.ts";
 import { makeHome, makeProject, ticket } from "./stand.ts";
-
-/** A PTY that echoes its input back as `echo:<input>` and exits when told to. */
-class FakePty implements Pty {
-  written: string[] = [];
-  private readonly listeners: ((data: string) => void)[] = [];
-  private readonly exits: ((code: number) => void)[] = [];
-
-  constructor(readonly spawn: PtySpawn) {}
-
-  write(data: string): void {
-    this.written.push(data);
-    this.emit(`echo:${data}`);
-  }
-  resize(): void {}
-  onData(listener: (data: string) => void): void {
-    this.listeners.push(listener);
-  }
-  onExit(listener: (code: number) => void): void {
-    this.exits.push(listener);
-  }
-  emit(data: string): void {
-    for (const listener of this.listeners) listener(data);
-  }
-  exit(code: number): void {
-    for (const listener of this.exits) listener(code);
-  }
-  kill(): void {
-    this.exit(129);
-  }
-}
-
-class FakeAdapter implements AgentAdapter {
-  ptys: FakePty[] = [];
-  spawn(spawn: PtySpawn): Pty {
-    const pty = new FakePty(spawn);
-    this.ptys.push(pty);
-    queueMicrotask(() => pty.emit("welcome\r\n"));
-    return pty;
-  }
-}
 
 const workflowSource = `import { readFileSync } from "node:fs";
 import { defineWorkflow, memory } from "workbay";
