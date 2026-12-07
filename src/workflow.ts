@@ -39,7 +39,7 @@ export interface Workflow {
 /** The serializable part of a stage that the daemon and the page see. */
 export interface StageView {
   actions: { id: string; label: string; to?: string }[];
-  display?: { label?: string; color?: string };
+  display?: Stage["display"];
 }
 
 const fn = z.custom<(...args: never[]) => unknown>((value) => typeof value === "function", "expected a function");

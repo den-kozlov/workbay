@@ -123,7 +123,7 @@ setTimeout(() => process.exit(3), 100);
   assert.match(epsilon?.error ?? "", /workflow worker exited with code 3/);
 });
 
-type View = { name: string; error?: string; configError?: string; tickets: TicketView[] };
+type View = { name: string; error?: string; configError?: string; tickets: TicketView[]; stages: Record<string, unknown> };
 
 function stagesOf(tickets: TicketView[] | undefined) {
   return tickets?.map(({ id, title, stage }) => ({ id, title, stage }));
@@ -139,6 +139,11 @@ async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, ms 
 }
 
 const viewOf = (name: string) => async () => ((await stand.projects()) as View[]).find((p) => p.name === name);
+
+/** The lines a test workflow appended to its `.workbay/calls.log`. */
+async function callsOf(path: string): Promise<string[]> {
+  return (await readFile(join(path, ".workbay", "calls.log"), "utf8").catch(() => "")).split("\n").filter(Boolean);
+}
 
 function workflowWithPrefix(prefix: string): string {
   return `import { defineWorkflow, memory } from "workbay";
@@ -255,9 +260,8 @@ export default defineWorkflow({
 `,
   );
   await stand.addProject(path);
-  const calls = async () => (await readFile(join(path, ".workbay", "calls.log"), "utf8").catch(() => "")).split("\n").filter(Boolean);
-  const nu = (await viewOf("nu")()) as View & { stages: Record<string, unknown> };
-  assert.deepEqual(nu.stages["ready-for-agent"], { actions: [{ id: "start", label: "Start", to: "in-progress" }] });
+  const nu = await viewOf("nu")();
+  assert.deepEqual(nu?.stages["ready-for-agent"], { actions: [{ id: "start", label: "Start", to: "in-progress" }] });
 
   const response = await fetch(`${stand.daemon.url}/api/projects/nu/tickets/1/actions/start`, { method: "POST" });
 
@@ -266,7 +270,7 @@ export default defineWorkflow({
   assert.deepEqual(stagesOf(after.tickets), [{ id: "1", title: "One", stage: "in-progress" }]);
   assert.deepEqual(after.tickets[0]?.labels, ["bug", "stage:in-progress"]);
   await sleep(200);
-  assert.deepEqual(await calls(), ["setLabels 1 bug,stage:in-progress", "onEnter in-progress 1"]);
+  assert.deepEqual(await callsOf(path), ["setLabels 1 bug,stage:in-progress", "onEnter in-progress 1"]);
 });
 
 test("onEnter fires for a stage change made outside Workbay, not for the stage a ticket already had", async () => {
@@ -282,7 +286,6 @@ export default defineWorkflow({
 });
 `,
   );
-  const calls = async () => (await readFile(join(path, ".workbay", "calls.log"), "utf8").catch(() => "")).split("\n").filter(Boolean);
   await stand.addProject(path);
   await stand.setTickets(path, [ticket("1", "One", ["stage:in-progress"]), ticket("2", "Two")]);
   await until(viewOf("xi"), (view) => view?.tickets.length === 2);
@@ -291,7 +294,7 @@ export default defineWorkflow({
   await until(viewOf("xi"), (view) => view?.tickets[1]?.stage === "in-progress");
   await sleep(200);
 
-  assert.deepEqual(await calls(), ["2"]);
+  assert.deepEqual(await callsOf(path), ["2"]);
 });
 
 test("an unknown action is a 404 and leaves the ticket where it was", async () => {

@@ -255,6 +255,7 @@ export async function startDaemon(options: {
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const json = (status: number, body: unknown) => sendJson(response, status, body);
+    const actionCall = actionPath.exec(request.url ?? "");
     if (request.method === "GET" && request.url === "/") {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(page);
@@ -268,8 +269,8 @@ export async function startDaemon(options: {
       const project = await addProject(home, path);
       await open(project);
       json(201, projects.get(project.path)?.view);
-    } else if (request.method === "POST" && actionPath.test(request.url ?? "")) {
-      const [, name, ticketId, actionId] = (request.url ?? "").match(actionPath)!.map(decodeURIComponent);
+    } else if (request.method === "POST" && actionCall !== null) {
+      const [name, ticketId, actionId] = actionCall.slice(1).map(decodeURIComponent);
       const state = [...projects.values()].find((candidate) => candidate.project.name === name);
       if (state === undefined) return json(404, { error: `no project ${name}` });
       const stage = state.view.tickets.find((ticket) => ticket.id === ticketId)?.stage;
