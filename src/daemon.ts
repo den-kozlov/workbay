@@ -360,6 +360,10 @@ export async function startDaemon(options: {
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => sendJson(response, 500, { error: String(error) }));
   });
+  // Node closes an idle keep-alive socket after 5 s. When the event loop stalls past that under load, the server closes
+  // the socket a client (fetch, the page) is already writing its next request on, and the request fails with ECONNRESET.
+  server.keepAliveTimeout = 60_000;
+  server.headersTimeout = 61_000;
   const sockets = new WebSocketServer({ noServer: true });
   const terminals = new WebSocketServer({ noServer: true });
   server.on("upgrade", (request, socket, head) => {

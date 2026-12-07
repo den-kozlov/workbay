@@ -333,3 +333,18 @@ test("a workflow watcher error stops the hot reload of its project only", async 
     await daemon.close();
   }
 });
+
+test("a fetch after a stalled event loop reuses the keep-alive socket, and close does not wait for it", async () => {
+  const daemon = await startDaemon({ home: await makeHome() });
+  try {
+    assert.deepEqual(await (await fetch(`${daemon.url}/api/projects`)).json(), []);
+    const until = Date.now() + 6_500;
+    while (Date.now() < until);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(await (await fetch(`${daemon.url}/api/projects`)).json(), []);
+  } finally {
+    const started = Date.now();
+    await daemon.close();
+    assert.ok(Date.now() - started < 2_000, `close took ${Date.now() - started} ms`);
+  }
+});
