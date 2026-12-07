@@ -281,7 +281,7 @@ function escapeHtml(text: string): string {
   return text.replace(/[&<>"]/g, (char) => `&#${char.charCodeAt(0)};`);
 }
 
-/** A session's tab: an xterm.js terminal on the session's socket, titled \`project · #ticket · type · status\`. */
+/** A session's tab: an xterm.js terminal on the session's socket, titled \`project · #ticket · type · status\`, beside the ticket's context panel (D21). */
 export function sessionPage(session: SessionView): string {
   return `<!doctype html>
 <html lang="en">
@@ -289,10 +289,27 @@ export function sessionPage(session: SessionView): string {
 <meta charset="utf-8">
 <title>${escapeHtml(session.title)}</title>
 <link rel="stylesheet" href="/assets/xterm.css">
-<style>html,body{margin:0;height:100%;background:#000}#terminal{height:100%}</style>
+<style>
+html,body{margin:0;height:100%;background:#000}
+body{display:flex}
+#terminal{flex:1;min-width:0;height:100%}
+#context{width:360px;flex:none;overflow-y:auto;box-sizing:border-box;padding:10px 12px;background:#f4f6f7;color:#17202a;font:13px/1.45 system-ui,sans-serif}
+#context h1{font-size:15px;margin:4px 0 6px}
+#context h2{font-size:11px;text-transform:uppercase;color:#5f6b76;margin:12px 0 4px}
+#context .doing{background:#e3eff0;border-radius:6px;padding:6px 8px;white-space:pre-wrap}
+#context .pill{display:inline-block;font:11px ui-monospace,monospace;border:1px solid #d9dfe3;border-radius:9px;padding:0 6px;margin:0 4px 2px 0}
+#context .stage{background:#0f6e73;color:#fff;border-color:#0f6e73}
+#context .body,#context .comment .text{white-space:pre-wrap;margin:0}
+#context .link{display:block}
+#context .comment{border-top:1px solid #d9dfe3;padding:4px 0}
+#context .author{color:#5f6b76;font-size:11px}
+#context button{font:inherit;border:1px solid #d9dfe3;border-radius:6px;padding:3px 9px;margin:0 4px 4px 0;background:#fff;cursor:pointer}
+#context textarea{width:100%;box-sizing:border-box;min-height:60px;font:inherit}
+</style>
 </head>
 <body>
 <div id="terminal"></div>
+<aside id="context"><p>Loading…</p></aside>
 <script src="/assets/xterm.js"></script>
 <script src="/assets/addon-fit.js"></script>
 <script>
@@ -316,6 +333,111 @@ socket.addEventListener("message", (event) => {
 });
 term.onData((data) => send({ type: "input", data }));
 term.focus();
+
+const panel = document.getElementById("context");
+let draft = "";
+
+function el(tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (value !== undefined) node.textContent = value;
+  return node;
+}
+
+function links(className, heading, tickets) {
+  const section = el("section", className);
+  if (tickets.length === 0) return section;
+  section.append(el("h2", "", heading));
+  for (const ticket of tickets) section.append(el("span", "link", "#" + ticket.id + (ticket.title ? " " + ticket.title : "")));
+  return section;
+}
+
+function ticketPath(context, ...rest) {
+  return "/api/projects/" + [context.session.project, ...rest].map(encodeURIComponent).join("/");
+}
+
+function drawPanel(context) {
+  const { session, ticket } = context;
+  const goal = session.action + ": " + ticket.title;
+  const doing = el("p", "doing", [ticket.stage, goal, session.lastMessage].filter(Boolean).join(" · "));
+  const labels = el("div", "labels");
+  for (const label of ticket.labels) if (label !== ticket.stage && !label.endsWith(":" + ticket.stage)) labels.append(el("span", "pill", label));
+
+  const actions = el("div", "actions");
+  for (const action of context.actions) {
+    const button = el("button", "action", action.label);
+    button.dataset.action = action.id;
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      const tab = action.kind === "pty" ? window.open("", "_blank") : null;
+      const response = await fetch(ticketPath(context, "tickets", ticket.id, "actions", action.id), { method: "POST" });
+      const body = await response.json();
+      if (!response.ok) {
+        tab?.close();
+        alert(body.error);
+      } else if (tab) tab.location = body.url;
+      button.disabled = false;
+      loadPanel();
+    });
+    actions.append(button);
+  }
+
+  const comments = el("section", "comments");
+  comments.append(el("h2", "", "Comments"));
+  for (const comment of ticket.comments) {
+    const item = el("div", "comment");
+    item.append(el("div", "author", comment.author + " · " + comment.createdAt), el("p", "text", comment.body));
+    comments.append(item);
+  }
+  const field = el("textarea");
+  field.placeholder = "Comment";
+  field.value = draft;
+  field.addEventListener("input", () => (draft = field.value));
+  const send = el("button", "send", "Comment");
+  send.addEventListener("click", async () => {
+    if (draft.trim() === "") return;
+    send.disabled = true;
+    const response = await fetch(ticketPath(context, "tasks", ticket.id, "comments"), { method: "POST", body: JSON.stringify({ body: draft }) });
+    send.disabled = false;
+    if (!response.ok) return alert((await response.json()).error);
+    draft = "";
+    field.value = "";
+  });
+  comments.append(field, send);
+
+  const heading = el("h1");
+  heading.append(el("span", "num", "#" + ticket.id + " "), el("span", "title", ticket.title));
+  panel.replaceChildren(
+    el("h2", "", "What we are doing here"),
+    doing,
+    links("chain", "Parents", context.parents),
+    heading,
+    el("span", "pill stage", ticket.stage),
+    labels,
+    actions,
+    el("p", "body", ticket.body),
+    links("blocked-by", "Blocked by", context.blockedBy),
+    links("blocking", "Blocks", context.blocking),
+    comments,
+  );
+}
+
+async function loadPanel() {
+  const response = await fetch("/api/sessions/" + encodeURIComponent(id) + "/context");
+  const body = await response.json();
+  if (!response.ok) return panel.replaceChildren(el("p", "error", body.error));
+  drawPanel(body);
+}
+
+// Every tracker poll that changed a ticket, a hook or a stage move comes as an event.
+function listen() {
+  const events = new WebSocket(location.origin.replace(/^http/, "ws") + "/api/events");
+  events.onmessage = loadPanel;
+  events.onclose = () => setTimeout(listen, 1000);
+}
+
+loadPanel();
+listen();
 </script>
 </body>
 </html>
