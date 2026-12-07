@@ -22,6 +22,7 @@ import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
 import { claudeUsage, limitedRunner, limitStops, resetMarginMs, type LimitSource, type LimitWindows } from "./limits.ts";
 import { preflight as runPreflight, takeLock } from "./preflight.ts";
+import { hasPlan, noPlanFlag, planText, verificationPlanOf, type ReportItem, type VerificationPlan } from "./verification.ts";
 import { OutOfScope, performTask, type RunScope, type TaskOperation } from "./tasks.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
@@ -70,6 +71,8 @@ export interface SessionContext {
   actions: StageView["actions"];
   /** The ticket's sessions and runs, newest first. */
   history: HistoryEntry[];
+  /** The ticket's plan, read from its body now, and the report of its latest run that gave one. */
+  verification: VerificationPlan & { flags: string[]; report?: ReportItem[] };
 }
 
 export interface DaemonInfo {
@@ -454,7 +457,12 @@ export async function startDaemon(options: {
       blocking: view.blocking.map(linkOf),
       actions: state.stages[view.stage]?.actions ?? [],
       history: storeOf(state).history(view.id),
+      verification: verificationOf(verificationPlanOf(body), storeOf(state).verificationReport(view.id)),
     };
+  }
+
+  function verificationOf(plan: VerificationPlan, report: ReportItem[] | undefined): SessionContext["verification"] {
+    return { ...plan, flags: hasPlan(plan) ? [] : [noPlanFlag], ...(report === undefined ? {} : { report }) };
   }
 
   function projectNamed(name: string): ProjectState {
@@ -492,6 +500,7 @@ export async function startDaemon(options: {
     const publish = (event: RunEvent) => {
       store.record(event);
       if (event.type === "phase") view.phase = event.phase;
+      if (event.type === "flag") view.flags = [...(view.flags ?? []), event.flag];
       if (event.type === "agent-start") {
         view.model = event.model;
         if (event.note !== undefined) view.note = event.note;
@@ -726,6 +735,7 @@ export async function startDaemon(options: {
           return true;
         },
         review: (ticket) => review(state, ticket),
+        verify: (ticket) => verify(state, ticket),
         async merge(tickets) {
           await merge(state, tickets.map((ticket) => ({ ticket, ...endings.get(ticket) })));
           for (const ticket of tickets) endings.delete(ticket);
@@ -878,6 +888,21 @@ export async function startDaemon(options: {
     return false;
   }
 
+  /** The gates on the ticket's branch, in its worktree; the first that fails blocks the merge and is commented. */
+  async function verify(state: ProjectState, ticket: string): Promise<boolean> {
+    const config = await state.worker.runConfig();
+    broadcast({ type: "executor", project: state.project.name, event: "verify", ticket });
+    const env = await sandbox.create({ project: state.project.name, repo: state.project.path, id: ticket, prepare: config.prepare ?? [] });
+    for (const gate of config.gates ?? []) {
+      const result = await env.exec(gate);
+      if (result.code === 0) continue;
+      const tail = `${result.stdout}${result.stderr}`.trim().split("\n").slice(-20).join("\n");
+      await state.worker.comment(ticket, `**Gates failed** on \`${env.branch}\`: \`${gate}\` exited with ${result.code}.\n\n\`\`\`\n${tail}\n\`\`\``);
+      return false;
+    }
+    return true;
+  }
+
   /**
    * The merger merges the branches not yet in the base (git tells, not a state file); then each merged ticket
    * is closed with its branch and worktree, or, when its run needed the human, stays open with the question.
@@ -937,10 +962,13 @@ export async function startDaemon(options: {
 
       publish({ type: "phase", run, phase: "agent" });
       const ticket = await state.worker.viewTicket(view.ticket);
+      const plan = verificationPlanOf(ticket.body);
+      if (!hasPlan(plan)) publish({ type: "flag", run, flag: noPlanFlag });
       const agentEnv = { WORKBAY_HOME: home, WORKBAY_PROJECT: state.project.name, WORKBAY_TICKET: view.ticket, WORKBAY_RUN: run };
       const { note, ...options } = await startOptions(state, "implementer", role, agentEnv, ticket);
       publish({ type: "agent-start", run, role: view.role, model: options.model, ...(note === undefined ? {} : { note }) });
-      const outcome = await agents.run({ cwd: env.path, prompt: template.replaceAll("{{TICKET}}", view.ticket), ...options, mcpUrl: `${url}/api/runs/${run}/mcp`, ...(stopSignal === undefined ? {} : { signal: stopSignal }) });
+      const prompt = template.replaceAll("{{TICKET}}", view.ticket).replaceAll("{{VERIFICATION}}", planText(plan));
+      const outcome = await agents.run({ cwd: env.path, prompt, ...options, mcpUrl: `${url}/api/runs/${run}/mcp`, ...(stopSignal === undefined ? {} : { signal: stopSignal }) });
       const { signal, question } = outcome;
       const ending: Ending = { ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) };
       publish({ type: "agent-end", run, ...ending });
@@ -952,6 +980,7 @@ export async function startDaemon(options: {
         status: view.status,
         ended_at: new Date().toISOString(),
         diff: artifacts.diff,
+        ...(artifacts.verificationReport === undefined ? {} : { verification: JSON.stringify(artifacts.verificationReport) }),
         ...ending,
         ...(outcome.sessionId === undefined ? {} : { session_id: outcome.sessionId }),
       });

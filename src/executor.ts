@@ -54,6 +54,8 @@ export interface ExecutorHost {
   implement(ticket: string): Promise<boolean>;
   /** One reviewer pass on the ticket's branch: true when the verdict is sound. */
   review(ticket: string): Promise<boolean>;
+  /** Runs the gates on the ticket's branch before it may merge: true when they pass. */
+  verify(ticket: string): Promise<boolean>;
   /** Merges the tickets' branches into the base and closes what was merged. */
   merge(tickets: string[]): Promise<void>;
   settings(): Promise<{ parallelism: number; maxPlannerFailures: number }>;
@@ -114,9 +116,16 @@ export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Prom
     }
     idleKey = undefined;
     const sound = new Set<string>();
+    // Verification has its own slot: an implementer slot is free again as soon as its review ends.
+    const verifySlot = serial();
+    const verifications: Promise<void>[] = [];
     await pool(planned, parallelism, () => host.stopped(), async (id) => {
-      if ((await host.implement(id)) && !host.halted() && (await host.review(id))) sound.add(id);
+      if (!(await host.implement(id)) || host.halted() || !(await host.review(id))) return;
+      verifications.push(verifySlot(async () => {
+        if (!host.halted() && (await host.verify(id).catch(() => false))) sound.add(id);
+      }));
     });
+    await Promise.all(verifications);
     if (sound.size > 0 && !host.halted()) await host.merge(planned.filter((id) => sound.has(id)));
     return true;
   }
@@ -129,4 +138,10 @@ async function pool(items: string[], size: number, stopped: () => boolean, work:
     for (let item = queue.shift(); item !== undefined && !stopped(); item = queue.shift()) await work(item);
   };
   await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
+}
+
+/** Runs the jobs given to it one at a time, in order. */
+function serial(): (job: () => Promise<void>) => Promise<void> {
+  let tail = Promise.resolve();
+  return (job) => (tail = tail.then(job));
 }

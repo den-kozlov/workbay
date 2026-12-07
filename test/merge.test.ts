@@ -29,7 +29,7 @@ export default defineWorkflow({
     review: "{{TICKET}} {{GATES}}",
     merge: "{{GATES}} {{BRANCHES}}",
   },
-  gates: ["npm test"],
+  gates: ["test -d .git || test -f .git"],
   executor: { ready: "ready", parallelism: 2 },
 });
 `;
@@ -100,8 +100,8 @@ test("implement → review → merge → close: the orchestrator closes merged t
 
   assert.equal(runner.merges.length, 1);
   assert.deepEqual(runner.merges[0]!.branches.sort(), ["workbay/ticket-1", "workbay/ticket-2"]);
-  assert.match(runner.merges[0]!.prompt, /^npm test /);
-  assert.ok(runner.reviews.every((prompt) => prompt.endsWith(" npm test")));
+  assert.match(runner.merges[0]!.prompt, /^test -d .git \|\| test -f .git /);
+  assert.ok(runner.reviews.every((prompt) => prompt.endsWith(" test -d .git || test -f .git")));
   const merges = (await git(repo, "log", "--merges", "--format=%s", "main")).stdout;
   assert.deepEqual(merges.split("\n").filter((line) => line !== "").sort(), ["Merge workbay/ticket-1", "Merge workbay/ticket-2", "merged before"]);
 

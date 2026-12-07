@@ -136,7 +136,7 @@ test("a run makes a worktree on the ticket's branch, commits there, and ends wit
   const runEvents = events.filter((message) => message.type === "run-event").map((message) => message.event!);
   assert.deepEqual(
     runEvents.map((event) => event.type),
-    ["run-start", "phase", "phase", "agent-start", "agent-end", "agent-commits", "run-end"],
+    ["run-start", "phase", "phase", "flag", "agent-start", "agent-end", "agent-commits", "run-end"],
   );
   assert.equal(runEvents.at(-1)?.status, "complete");
   assert.equal(runEvents.find((event) => event.type === "agent-end")?.signal, "COMPLETE");
