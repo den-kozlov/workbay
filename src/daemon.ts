@@ -390,7 +390,7 @@ export async function startDaemon(options: {
       view.title = titleOf(view);
       // On close the daemon records the end itself, before its stores close.
       if (!closed) store.update(id, { status: view.status, ended_at: new Date().toISOString() });
-      for (const tab of session.tabs) tab.send(JSON.stringify({ type: "status", status: view.status, title: view.title }));
+      sendStatus(session);
       void refresh(state);
     });
     void refresh(state);
@@ -415,21 +415,30 @@ export async function startDaemon(options: {
     if (!isHookEvent(event)) throw new HttpError(400, `unknown hook event ${String(event)}`);
     session.hooked = true;
     clearTimeout(session.quiet);
-    const { view } = session;
     if (event === "Stop") {
-      if (typeof body.last_assistant_message === "string") view.lastMessage = body.last_assistant_message;
+      if (typeof body.last_assistant_message === "string") session.view.lastMessage = body.last_assistant_message;
       setWaiting(session, true);
     } else if (event === "StopFailure") {
-      view.status = "failed";
-      view.error = [body.error, body.error_details, body.message].find((text) => typeof text === "string") ?? "the agent failed";
-      view.waiting = false;
-      view.title = titleOf(view);
-      session.store.update(view.id, { status: "failed", error: view.error });
-      for (const tab of session.tabs) tab.send(JSON.stringify({ type: "status", status: view.status, title: view.title }));
-      broadcast({ type: "session-changed", session: view.id });
+      failSession(session, [body.error, body.error_details, body.message].find((text) => typeof text === "string") ?? "the agent failed");
     } else {
       setWaiting(session, false);
     }
+  }
+
+  /** The agent reported its failure; the PTY stays up for the operator to read, and its exit no longer changes the status. */
+  function failSession(session: Session, error: string): void {
+    const { view } = session;
+    view.status = "failed";
+    view.error = error;
+    view.waiting = false;
+    view.title = titleOf(view);
+    session.store.update(view.id, { status: "failed", error });
+    sendStatus(session);
+    broadcast({ type: "session-changed", session: view.id });
+  }
+
+  function sendStatus({ view, tabs }: Session): void {
+    for (const tab of tabs) tab.send(JSON.stringify({ type: "status", status: view.status, title: view.title }));
   }
 
   /** A browser tab on the session: it gets the screen so far, then the live output; closing it leaves the PTY running. */
