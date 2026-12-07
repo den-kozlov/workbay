@@ -58,6 +58,7 @@ function cliRoad(run: AgentRun): Road {
 }
 
 async function mcpRoad(run: AgentRun): Promise<Road> {
+  assert.ok(run.mcpUrl, "the run has no MCP endpoint");
   const client = new Client({ name: "test-agent", version: "0" });
   await client.connect(new StreamableHTTPClientTransport(new URL(run.mcpUrl)));
   const call = async (name: string, args: Record<string, string>) => {
@@ -183,6 +184,7 @@ test("the CLI and the MCP server give the same tracker result, and both reject w
 
 test("a run hands its agent the daemon MCP server; the endpoint closes with the run", async () => {
   const run = runner.runs.at(-1)!;
+  assert.ok(run.mcpUrl);
   assert.match(run.mcpUrl, new RegExp(`^${daemon.url}/api/runs/[^/]+/mcp$`));
   const response = await fetch(run.mcpUrl, { method: "POST", body: "{}" });
   assert.equal(response.status, 404);

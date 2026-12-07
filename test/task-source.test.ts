@@ -174,6 +174,7 @@ const seeded = (count: number, state: "OPEN" | "CLOSED", from = 1): GhIssue[] =>
     assignees: [],
     updatedAt: "2026-12-01T09:00:00Z",
     parent: null,
+    subIssuesSummary: { total: 0 },
     subIssues: { nodes: [] },
     blockedBy: { nodes: [] },
     blocking: { nodes: [] },
