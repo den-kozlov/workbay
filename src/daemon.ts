@@ -438,11 +438,12 @@ export async function startDaemon(options: {
     }
   }
 
-  /** The scope of an active run, named by the run id the agent sends; a run that ended has none. */
-  function scopeOf(run: string | undefined): RunScope | undefined {
+  /** The scope of an active run of the project, named by the run id the agent sends; a run that ended has none. */
+  function scopeOf(run: string | undefined, project: string): RunScope | undefined {
     if (run === undefined) return undefined;
     const scope = scopes.get(run);
     if (scope === undefined) throw new HttpError(404, `no active run ${run}`);
+    if (runs.get(run)?.project !== project) throw new HttpError(403, `run ${run} works on another project than ${project}`);
     return scope;
   }
 
@@ -457,11 +458,7 @@ export async function startDaemon(options: {
 
   async function routeTask(state: ProjectState, method: string, rest: string[], request: IncomingMessage): Promise<[number, unknown]> {
     const header = request.headers["x-workbay-run"];
-    const run = typeof header === "string" ? header : undefined;
-    const scope = scopeOf(run);
-    if (run !== undefined && runs.get(run)?.project !== state.project.name) {
-      throw new HttpError(403, `run ${run} works on another project than ${state.project.name}`);
-    }
+    const scope = scopeOf(typeof header === "string" ? header : undefined, state.project.name);
     const [id, sub] = rest;
     if (method === "POST" && id === undefined) {
       const body = await readBody(request);
@@ -587,7 +584,7 @@ export async function startDaemon(options: {
       const run = runs.get(name);
       if (run === undefined) return json(404, { error: `no active run ${name}` });
       const state = projectNamed(run.project);
-      const scope = scopeOf(name);
+      const scope = scopeOf(name, run.project);
       await serveMcp(request, response, (operation) => perform(state, operation, scope));
     } else if (request.method === "GET" && path === "/api/runs") {
       json(200, [...runs.values()]);
