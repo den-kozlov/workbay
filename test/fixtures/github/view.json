@@ -1,0 +1,28 @@
+{
+  "number": 12,
+  "title": "Port the parser",
+  "body": "Move it over.",
+  "state": "OPEN",
+  "labels": [{ "id": "LA_1", "name": "ready-for-agent", "description": "", "color": "0e8a16" }],
+  "assignees": [{ "id": "U_1", "login": "alice", "name": "Alice" }],
+  "updatedAt": "2026-12-01T09:30:00Z",
+  "parent": { "id": "I_1", "number": 2, "state": "OPEN", "title": "Spec", "url": "https://github.com/acme/app/issues/2" },
+  "subIssues": {
+    "nodes": [{ "id": "I_13", "number": 13, "state": "CLOSED", "title": "Lexer", "url": "https://github.com/acme/app/issues/13" }],
+    "totalCount": 1
+  },
+  "blockedBy": {
+    "nodes": [
+      { "id": "I_5", "number": 5, "state": "CLOSED", "title": "Contract", "url": "https://github.com/acme/app/issues/5" },
+      { "id": "I_7", "number": 7, "state": "OPEN", "title": "Grammar", "url": "https://github.com/acme/app/issues/7" }
+    ],
+    "totalCount": 2
+  },
+  "blocking": {
+    "nodes": [{ "id": "I_14", "number": 14, "state": "OPEN", "title": "Printer", "url": "https://github.com/acme/app/issues/14" }],
+    "totalCount": 1
+  },
+  "comments": [
+    { "id": "IC_1", "author": { "login": "bob" }, "authorAssociation": "OWNER", "body": "On it.", "createdAt": "2026-12-01T09:00:00Z" }
+  ]
+}
