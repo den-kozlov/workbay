@@ -841,8 +841,10 @@ export async function startDaemon(options: {
         ...cut(state),
       });
     }
-    for (const { ticket, signal, question } of tickets) {
-      if (!(await merged(ticket))) continue;
+    const done: typeof tickets = [];
+    for (const ending of tickets) if (await merged(ending.ticket)) done.push(ending);
+    if (done.length > 0) await lifecycle(state, "mergeDone", { merged: done.map(({ ticket }) => branchOf(ticket)) });
+    for (const { ticket, signal, question } of done) {
       if (signal === "NEEDS-HUMAN") {
         await state.worker.comment(ticket, `**Merged, left open for the human:** ${question ?? "the run ended with NEEDS-HUMAN"}`);
         continue;

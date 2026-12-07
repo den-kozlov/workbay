@@ -28,6 +28,7 @@ export const fixture: Plugin = {
   lifecycle: {
     iterationStart: ({ iteration }) => log("iterationStart " + iteration),
     branchReady: ({ ticket, branch }) => log("branchReady " + ticket + " " + branch),
+    mergeDone: ({ merged }) => log("mergeDone " + merged.join(",")),
     iterationEnd: ({ iteration }) => log("iterationEnd " + iteration),
     runEnd: () => log("runEnd"),
   },
@@ -45,8 +46,9 @@ export default defineWorkflow({
   roles: {
     planner: { model: "planner-model" },
     implementer: { model: "implementer-model", byLabel: { docs: { model: "docs-model" } } },
+    merger: { model: "merger-model" },
   },
-  prompts: { plan: "Plan these: {{TICKETS}}", implement: "Fix #{{TICKET}}." },
+  prompts: { plan: "Plan these: {{TICKETS}}", implement: "Fix #{{TICKET}}.", merge: "Merge {{BRANCHES}}" },
   executor: { ready: "ready" },
   plugins: [fixture, jev({ cheapModel: "cheap-model", ask: async ({ title }) => (title.includes("easy") ? 0.95 : 0.2) })],
 });
@@ -59,6 +61,13 @@ class ScriptedRunner implements AgentRunner {
       const ready = (JSON.parse(run.prompt.slice("Plan these: ".length)) as { id: string }[]).map(({ id }) => ({ id }));
       return { output: `<plan>${JSON.stringify({ issues: ready })}</plan>` };
     }
+    if (run.model === "merger-model") {
+      for (const { branch } of JSON.parse(run.prompt.slice("Merge ".length)) as { branch: string }[]) {
+        await exec("git", ["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", branch, "-m", `Merge ${branch}`], { cwd: run.cwd });
+      }
+      return { output: "" };
+    }
+    await exec("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "work"], { cwd: run.cwd });
     this.runs.push({ ...run, at: Date.now() });
     return { output: "<promise>COMPLETE</promise>", signal: "COMPLETE" as const };
   }
@@ -129,7 +138,7 @@ test("plugins get the lifecycle events and show in the header", async () => {
   await daemon.close();
   daemons.splice(daemons.indexOf(daemon), 1);
   const lines = (await readFile(log, "utf8")).trim().split("\n");
-  assert.deepEqual(lines.slice(0, 3), ["iterationStart 1", "branchReady 1 workbay/ticket-1", "iterationEnd 1"]);
+  assert.deepEqual(lines.slice(0, 4), ["iterationStart 1", "branchReady 1 workbay/ticket-1", "mergeDone workbay/ticket-1", "iterationEnd 1"]);
   assert.equal(lines.at(-1), "runEnd");
 });
 
