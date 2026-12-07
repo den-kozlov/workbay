@@ -5,12 +5,12 @@ import type { AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
-import { claudeAgentRunner, type AgentRunner } from "./agent-runner.ts";
+import { claudeAgentRunner, type AgentRunner, type Signal } from "./agent-runner.ts";
 import { page } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
 import type { TicketSummary } from "./source.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
-import { RunStore, type RunEvent, type RunView } from "./runs.ts";
+import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
@@ -130,6 +130,12 @@ function optionalString(body: Record<string, unknown>, name: string): string | u
   return body[name] === undefined ? undefined : stringField(body, name);
 }
 
+function statusOf(signal: Signal | undefined): RunStatus {
+  if (signal === "COMPLETE") return "complete";
+  if (signal === "NEEDS-HUMAN") return "needs-human";
+  return "incomplete";
+}
+
 export async function startDaemon(options: {
   home: string;
   port?: number;
@@ -212,9 +218,12 @@ export async function startDaemon(options: {
     }
   }
 
+  function hasActiveRun(project: string, ticket: string): boolean {
+    return [...runs.values()].some((run) => run.project === project && run.ticket === ticket);
+  }
+
   function withSubstate(state: ProjectState, view: TicketView): TicketView {
-    const running = [...runs.values()].some((run) => run.project === state.project.name && run.ticket === view.id);
-    return running ? { ...view, substate: "⚙ run" } : view;
+    return hasActiveRun(state.project.name, view.id) ? { ...view, substate: "⚙ run" } : view;
   }
 
   function projectNamed(name: string): ProjectState {
@@ -224,9 +233,7 @@ export async function startDaemon(options: {
   }
 
   function startRun(state: ProjectState, ticket: string): RunView {
-    if ([...runs.values()].some((run) => run.project === state.project.name && run.ticket === ticket)) {
-      throw new HttpError(409, `ticket ${ticket} already has a run`);
-    }
+    if (hasActiveRun(state.project.name, ticket)) throw new HttpError(409, `ticket ${ticket} already has a run`);
     const view: RunView = {
       id: randomUUID(),
       project: state.project.name,
@@ -284,7 +291,7 @@ export async function startDaemon(options: {
 
       const artifacts = await env.collect(outcome);
       publish({ type: "agent-commits", run, commits: artifacts.commits });
-      view.status = signal === "COMPLETE" ? "complete" : signal === "NEEDS-HUMAN" ? "needs-human" : "incomplete";
+      view.status = statusOf(signal);
       store.update(run, {
         status: view.status,
         ended_at: new Date().toISOString(),

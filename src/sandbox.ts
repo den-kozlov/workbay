@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { AgentOutcome } from "./agent-runner.ts";
 
-const run = promisify(execFile);
+const execFileAsync = promisify(execFile);
 
 export interface ExecResult {
   code: number;
@@ -58,7 +58,7 @@ export function worktreeProvider(root: string): SandboxProvider {
     async create({ project, repo, id, prepare }) {
       const path = join(root, project, id);
       const branch = branchOf(id);
-      const git = (...args: string[]) => run("git", args, { cwd: repo });
+      const git = (...args: string[]) => execFileAsync("git", args, { cwd: repo });
       const exists = await access(path).then(() => true, () => false);
       if (!exists) {
         await mkdir(join(root, project), { recursive: true });
@@ -66,7 +66,7 @@ export function worktreeProvider(root: string): SandboxProvider {
         if (branchExists) await git("worktree", "add", path, branch);
         else await git("worktree", "add", "-b", branch, path);
       }
-      const base = (await run("git", ["rev-parse", "HEAD"], { cwd: path })).stdout.trim();
+      const base = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: path })).stdout.trim();
       for (const command of prepare) {
         const result = await exec(path, command);
         if (result.code !== 0) throw new Error(`prepare "${command}" failed with code ${result.code}: ${result.stderr.trim()}`);
@@ -77,8 +77,8 @@ export function worktreeProvider(root: string): SandboxProvider {
         exec: (command) => exec(path, command),
         attach: () => spawn(process.env.SHELL ?? "sh", ["-i"], { cwd: path }),
         async collect(outcome) {
-          const diff = (await run("git", ["diff", base, "HEAD"], { cwd: path })).stdout;
-          const log = (await run("git", ["log", "--reverse", "--format=%s", `${base}..HEAD`], { cwd: path })).stdout;
+          const diff = (await execFileAsync("git", ["diff", base, "HEAD"], { cwd: path })).stdout;
+          const log = (await execFileAsync("git", ["log", "--reverse", "--format=%s", `${base}..HEAD`], { cwd: path })).stdout;
           return { diff, commits: log.split("\n").filter((line) => line !== ""), outcome };
         },
         async destroy() {
