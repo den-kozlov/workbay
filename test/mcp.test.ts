@@ -94,10 +94,17 @@ class RoadRunner implements AgentRunner {
   followUps = new Map<string, string>();
   outsider = "";
   roadOf = new Map<string, "cli" | "mcp">();
+  /** A ticket whose run does only this, instead of the scenario. */
+  instead = new Map<string, (run: AgentRun) => Promise<void>>();
 
   async run(run: AgentRun) {
     this.runs.push(run);
     const ticket = run.env.WORKBAY_TICKET!;
+    const instead = this.instead.get(ticket);
+    if (instead !== undefined) {
+      await instead(run);
+      return { output: "<promise>COMPLETE</promise>", signal: "COMPLETE" as const };
+    }
     const road = this.roadOf.get(ticket) === "cli" ? cliRoad(run) : await mcpRoad(run);
     try {
       this.followUps.set(ticket, await scenario(road, ticket, this.outsider));
@@ -111,15 +118,26 @@ class RoadRunner implements AgentRunner {
 let home: string;
 let daemon: Daemon;
 const runner = new RoadRunner();
-const tasks = (path = "") => `${daemon.url}/api/projects/lambda/tasks${path}`;
+const tasks = (path = "", project = "lambda") => `${daemon.url}/api/projects/${project}/tasks${path}`;
 
-async function createTicket(title: string): Promise<string> {
-  const response = await fetch(tasks(), { method: "POST", body: JSON.stringify({ title, body: "Body." }) });
+async function createTicket(title: string, project = "lambda"): Promise<string> {
+  const response = await fetch(tasks("", project), { method: "POST", body: JSON.stringify({ title, body: "Body." }) });
   return ((await response.json()) as { id: string }).id;
 }
 
-async function view(id: string): Promise<Ticket> {
-  return (await fetch(tasks(`/${id}`))).json() as Promise<Ticket>;
+async function view(id: string, project = "lambda"): Promise<Ticket> {
+  return (await fetch(tasks(`/${id}`, project))).json() as Promise<Ticket>;
+}
+
+async function addProject(name: string): Promise<void> {
+  const repo = join(await mkdtemp(join(tmpdir(), "workbay-project-")), name);
+  await mkdir(join(repo, ".workbay", "tickets"), { recursive: true });
+  await writeFile(join(repo, ".workbay", "workflow.ts"), workflowSource);
+  await writeFile(join(repo, ".gitignore"), ".workbay/\n");
+  await git(repo, "init", "-q", "-b", "main");
+  await git(repo, "add", ".gitignore");
+  await git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init");
+  await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
 }
 
 async function runTo(ticket: string): Promise<void> {
@@ -134,15 +152,9 @@ async function runTo(ticket: string): Promise<void> {
 
 before(async () => {
   home = await makeHome();
-  const repo = join(await mkdtemp(join(tmpdir(), "workbay-project-")), "lambda");
-  await mkdir(join(repo, ".workbay", "tickets"), { recursive: true });
-  await writeFile(join(repo, ".workbay", "workflow.ts"), workflowSource);
-  await writeFile(join(repo, ".gitignore"), ".workbay/\n");
-  await git(repo, "init", "-q", "-b", "main");
-  await git(repo, "add", ".gitignore");
-  await git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init");
   daemon = await startDaemon({ home, pollMs: 50, runner });
-  await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
+  await addProject("lambda");
+  await addProject("kappa");
 });
 after(() => daemon.close());
 
@@ -186,4 +198,22 @@ test("a follow-up created through the API carries its Follow-up line", async () 
   const response = await fetch(tasks(), { method: "POST", body: JSON.stringify({ title: "F", body: "Do it.", followUpOf: "7" }) });
   const { id } = (await response.json()) as { id: string };
   assert.equal((await view(id)).body, "Do it.\n\nFollow-up of #7.");
+});
+
+test("a run's header cannot write to another project's ticket with the same id", async () => {
+  const ticket = await createTicket("Ticket");
+  let twin = await createTicket("Twin", "kappa");
+  while (twin !== ticket) twin = await createTicket("Twin", "kappa");
+  let status = 0;
+  runner.instead.set(ticket, async (run) => {
+    const response = await fetch(tasks(`/${twin}/comments`, "kappa"), {
+      method: "POST",
+      headers: { "x-workbay-run": run.env.WORKBAY_RUN! },
+      body: JSON.stringify({ body: "Not my project" }),
+    });
+    status = response.status;
+  });
+  await runTo(ticket);
+  assert.equal(status, 403);
+  assert.deepEqual((await view(twin, "kappa")).comments, []);
 });
