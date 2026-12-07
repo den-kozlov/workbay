@@ -1,0 +1,103 @@
+// The executor loop (castle-keep's engine): poll the ready tickets, let the
+// planner pick the ones that may run side by side, run an implementer on each,
+// at most `parallelism` at once; with no work, wait longer each time.
+
+/** A ready ticket as the planner sees it. */
+export interface ReadyTicket {
+  id: string;
+  title: string;
+  labels: string[];
+  changeKey: string;
+}
+
+export const baseIdleMs = 60_000;
+
+/** The wait after the n-th idle iteration in a row (from 0): the base, then ×2, up to 60 times the base. */
+export function idleWait(idle: number, baseMs = baseIdleMs): number {
+  return Math.min(baseMs * 2 ** idle, baseMs * 60);
+}
+
+/** One key for the whole ready set: it changes when a ticket joins, leaves or changes. */
+export function readySetKey(tickets: ReadyTicket[]): string {
+  return tickets
+    .map((ticket) => `${ticket.id}:${ticket.changeKey}`)
+    .sort()
+    .join(",");
+}
+
+/** The ticket ids of `<plan>{"issues":[{"id":…}]}</plan>`, or undefined when the output has no readable plan. */
+export function planOf(output: string): string[] | undefined {
+  const text = /<plan>([\s\S]*?)<\/plan>/.exec(output)?.[1];
+  if (text === undefined) return undefined;
+  let plan: unknown;
+  try {
+    plan = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const issues = (plan as { issues?: unknown } | null)?.issues;
+  if (!Array.isArray(issues)) return undefined;
+  return issues.flatMap((issue: unknown) => {
+    const id = (issue as { id?: unknown } | null)?.id;
+    return typeof id === "string" || typeof id === "number" ? [String(id)] : [];
+  });
+}
+
+export interface ExecutorHost {
+  /** The project's ready tickets after a fresh poll, or undefined when the workflow has no executor. */
+  ready(): Promise<ReadyTicket[] | undefined>;
+  /** One planner pass over the ready tickets: its output. */
+  plan(tickets: ReadyTicket[]): Promise<string>;
+  /** One implementer run on the ticket, to its end. */
+  implement(ticket: string): Promise<void>;
+  settings(): Promise<{ parallelism: number; maxPlannerFailures: number }>;
+  /** Waits `ms`, or less when the executor stops. */
+  idle(ms: number): Promise<void>;
+  stopped(): boolean;
+}
+
+/** Runs the loop until the host stops; an iteration that does no work waits by `idleWait`. */
+export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Promise<void> {
+  let idle = 0;
+  /** The ready set of the last idle iteration: planning it again would give the same empty plan. */
+  let idleKey: string | undefined;
+  while (!host.stopped()) {
+    // A failed poll or a worker that will not load is an iteration without work.
+    const worked = await iterate().catch(() => false);
+    if (worked) {
+      idle = 0;
+      continue;
+    }
+    await host.idle(idleWait(idle, baseMs));
+    idle++;
+  }
+
+  async function iterate(): Promise<boolean> {
+    const ready = await host.ready();
+    if (ready === undefined || ready.length === 0) return false;
+    const key = readySetKey(ready);
+    if (key === idleKey) return false;
+    const { parallelism, maxPlannerFailures } = await host.settings();
+    const readyIds = new Set(ready.map((ticket) => ticket.id));
+    let plan: string[] | undefined;
+    for (let attempt = 0; attempt < maxPlannerFailures && plan === undefined && !host.stopped(); attempt++) {
+      plan = planOf(await host.plan(ready).catch(() => ""));
+    }
+    const planned = [...new Set(plan ?? [])].filter((id) => readyIds.has(id));
+    if (planned.length === 0) {
+      idleKey = key;
+      return false;
+    }
+    idleKey = undefined;
+    await pool(planned, parallelism, (id) => host.implement(id));
+    return true;
+  }
+}
+
+async function pool(items: string[], size: number, work: (item: string) => Promise<void>): Promise<void> {
+  const queue = [...items];
+  const worker = async () => {
+    for (let item = queue.shift(); item !== undefined; item = queue.shift()) await work(item);
+  };
+  await Promise.all(Array.from({ length: Math.min(size, items.length) }, worker));
+}

@@ -11,8 +11,8 @@ export interface AgentRun {
   effort?: EffortLevel;
   /** Added to the agent's environment: WORKBAY_PROJECT and WORKBAY_TICKET let `workbay task …` find its ticket. */
   env: Record<string, string>;
-  /** The daemon MCP server of this run, with the operations of `workbay task …`. */
-  mcpUrl: string;
+  /** The daemon MCP server of this run, with the operations of `workbay task …`; the planner has none. */
+  mcpUrl?: string;
 }
 
 export interface AgentOutcome {
@@ -49,7 +49,7 @@ export const claudeAgentRunner: AgentRunner = {
         model,
         ...(effort === undefined ? {} : { effort }),
         env: { ...process.env, ...env },
-        mcpServers: { workbay: { type: "http", url: mcpUrl } },
+        ...(mcpUrl === undefined ? {} : { mcpServers: { workbay: { type: "http", url: mcpUrl } } }),
         permissionMode: "bypassPermissions",
         allowDangerouslySkipPermissions: true,
       },

@@ -44,10 +44,21 @@ export interface Workflow {
   /** Moves the ticket to the stage `to` with the tracker's primitives. */
   transition?(context: StageContext & { to: string }): unknown;
   roles?: Partial<Record<Role, RoleConfig>>;
-  /** Prompt templates by step; `{{TICKET}}` stands for the ticket id. */
-  prompts?: { implement?: string };
+  /** Prompt templates by step; `{{TICKET}}` stands for the ticket id, `{{TICKETS}}` in `plan` for the ready tickets as JSON. */
+  prompts?: { plan?: string; implement?: string };
   /** Shell commands run in a new worktree before the agent starts. */
   prepare?: string[];
+  /** The executor loop; without it the daemon starts runs only when asked. */
+  executor?: ExecutorConfig;
+}
+
+export interface ExecutorConfig {
+  /** The stage whose tickets are ready for agents (when no open ticket blocks them). */
+  ready: string;
+  /** Implementer agents at once; 3 by default. */
+  parallelism?: number;
+  /** Planner attempts per iteration; 3 by default. */
+  maxPlannerFailures?: number;
 }
 
 /** The serializable part of a stage that the daemon and the page see. */
@@ -57,7 +68,7 @@ export interface StageView {
 }
 
 /** The plain-data part of a workflow, which the worker hands to the daemon. */
-export type RunConfig = Pick<Workflow, "roles" | "prompts" | "prepare">;
+export type RunConfig = Pick<Workflow, "roles" | "prompts" | "prepare" | "executor">;
 
 const fn = z.custom<(...args: never[]) => unknown>((value) => typeof value === "function", "expected a function");
 const role = z.object({ model: z.string(), effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional() });
@@ -87,8 +98,15 @@ const workflowSchema = z
     stages: z.record(z.string(), stageSchema).optional(),
     transition: fn.optional(),
     roles: z.object({ planner: role, implementer: role, reviewer: role, merger: role }).partial().optional(),
-    prompts: z.object({ implement: z.string() }).partial().optional(),
+    prompts: z.object({ plan: z.string(), implement: z.string() }).partial().optional(),
     prepare: z.array(z.string()).optional(),
+    executor: z
+      .strictObject({
+        ready: z.string(),
+        parallelism: z.number().int().positive().optional(),
+        maxPlannerFailures: z.number().int().positive().optional(),
+      })
+      .optional(),
   })
   .superRefine((workflow, context) => {
     if (workflow.transition !== undefined) return;
