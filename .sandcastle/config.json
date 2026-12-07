@@ -42,7 +42,7 @@
   ],
   "hooks": {
     "sandbox.worktreeBuildup": [
-      "npm ci"
+      "npm ci --include=dev"
     ]
   },
   "plugins": [
