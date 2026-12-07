@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
@@ -80,4 +81,30 @@ setTimeout(() => process.exit(3), 100);
 
   const epsilon = ((await stand.projects()) as { name: string; error?: string }[]).find((p) => p.name === "epsilon");
   assert.match(epsilon?.error ?? "", /workflow worker exited with code 3/);
+});
+
+test("a project's own adapter is polled, and only a ticket with a new change key is viewed again", async () => {
+  const path = await stand.makeProject("zeta", [ticket("1", "Stays"), ticket("2", "Changes")]);
+  const fixture = fileURLToPath(new URL("./fixtures/viewed-source.ts", import.meta.url));
+  await writeFile(
+    join(path, ".workbay", "workflow.ts"),
+    `import { defineWorkflow } from "workbay";
+import { viewedSource } from ${JSON.stringify(fixture)};
+export default defineWorkflow({ source: viewedSource(import.meta.dirname), stateOf: (ticket) => ticket.labels[0] ?? "none" });
+`,
+  );
+  const views = async () => (await readFile(join(path, ".workbay", "views.log"), "utf8")).split("\n").filter(Boolean);
+  await stand.addProject(path);
+  await sleep(200);
+  assert.deepEqual((await views()).toSorted(), ["1", "2"]);
+
+  await stand.setTickets(path, [ticket("1", "Stays"), ticket("2", "Changes", ["done-soon"])]);
+  await sleep(200);
+
+  assert.deepEqual((await views()).toSorted(), ["1", "2", "2"]);
+  const zeta = ((await stand.projects()) as { name: string; tickets: unknown[] }[]).find((p) => p.name === "zeta");
+  assert.deepEqual(zeta?.tickets, [
+    { id: "1", title: "Stays", stage: "none" },
+    { id: "2", title: "Changes", stage: "done-soon" },
+  ]);
 });

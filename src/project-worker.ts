@@ -1,7 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { RpcCall, WorkerMessage } from "./worker.ts";
-import type { Ticket } from "./workflow.ts";
+import type { Ticket, TicketSummary } from "./source.ts";
 
 export class ProjectWorker {
   private readonly child: ChildProcess;
@@ -46,8 +46,12 @@ export class ProjectWorker {
     });
   }
 
-  listTickets(): Promise<Ticket[]> {
-    return this.call({ method: "listTickets" }) as Promise<Ticket[]>;
+  listTickets(): Promise<TicketSummary[]> {
+    return this.call({ method: "listTickets" }) as Promise<TicketSummary[]>;
+  }
+
+  viewTicket(id: string): Promise<Ticket> {
+    return this.call({ method: "viewTicket", ticketId: id }) as Promise<Ticket>;
   }
 
   stateOf(ticket: Ticket): Promise<string> {

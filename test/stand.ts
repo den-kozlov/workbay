@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
-import type { Ticket } from "../src/workflow.ts";
+import type { TicketInput } from "../src/sources/memory.ts";
 
 const workflowSource = `import { readFileSync } from "node:fs";
 import { defineWorkflow, memory } from "workbay";
@@ -18,13 +18,13 @@ export default defineWorkflow({
 export interface Stand {
   home: string;
   daemon: Daemon;
-  makeProject(name: string, tickets: Ticket[]): Promise<string>;
-  setTickets(projectPath: string, tickets: Ticket[]): Promise<void>;
+  makeProject(name: string, tickets: TicketInput[]): Promise<string>;
+  setTickets(projectPath: string, tickets: TicketInput[]): Promise<void>;
   addProject(path: string): Promise<Response>;
   projects(): Promise<unknown>;
 }
 
-export function ticket(id: string, title: string, labels: string[] = []): Ticket {
+export function ticket(id: string, title: string, labels: string[] = []): TicketInput {
   return { id, title, labels, state: "open" };
 }
 
@@ -32,7 +32,7 @@ export async function makeHome(): Promise<string> {
   return mkdtemp(join(tmpdir(), "workbay-home-"));
 }
 
-export async function makeProject(name: string, tickets: Ticket[]): Promise<string> {
+export async function makeProject(name: string, tickets: TicketInput[]): Promise<string> {
   const path = join(await mkdtemp(join(tmpdir(), "workbay-project-")), name);
   await mkdir(join(path, ".workbay"), { recursive: true });
   await writeFile(join(path, ".workbay", "workflow.ts"), workflowSource);
@@ -40,7 +40,7 @@ export async function makeProject(name: string, tickets: Ticket[]): Promise<stri
   return path;
 }
 
-export async function setTickets(projectPath: string, tickets: Ticket[]): Promise<void> {
+export async function setTickets(projectPath: string, tickets: TicketInput[]): Promise<void> {
   await writeFile(join(projectPath, ".workbay", "tickets.json"), JSON.stringify(tickets));
 }
 

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { page } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
+import type { TicketSummary } from "./source.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 
 export interface TicketView {
@@ -64,6 +65,10 @@ interface ProjectState {
   project: Project;
   worker: ProjectWorker;
   view: ProjectView;
+  /** The last viewed ticket by id, with its stage: viewed again only when its `changeKey` changes. */
+  cache: Map<string, { changeKey: string; view: TicketView }>;
+  /** The poll in flight: a poll that comes while one runs waits for it instead of reading the tracker again. */
+  polling?: Promise<void>;
 }
 
 export async function startDaemon(options: { home: string; port?: number; pollMs?: number }): Promise<Daemon> {
@@ -82,14 +87,24 @@ export async function startDaemon(options: { home: string; port?: number; pollMs
     for (const client of sockets.clients) client.send(message);
   }
 
-  async function refresh(state: ProjectState): Promise<void> {
+  async function ticketView(state: ProjectState, summary: TicketSummary): Promise<TicketView> {
+    const cached = state.cache.get(summary.id);
+    if (cached?.changeKey === summary.changeKey) return cached.view;
+    const ticket = await state.worker.viewTicket(summary.id);
+    return { id: ticket.id, title: ticket.title, stage: await state.worker.stateOf(ticket) };
+  }
+
+  function refresh(state: ProjectState): Promise<void> {
+    state.polling ??= poll(state).finally(() => (state.polling = undefined));
+    return state.polling;
+  }
+
+  async function poll(state: ProjectState): Promise<void> {
     let next: ProjectView;
     try {
-      const tickets = await state.worker.listTickets();
-      const open = tickets.filter((ticket) => ticket.state === "open");
-      const views = await Promise.all(
-        open.map(async (ticket) => ({ id: ticket.id, title: ticket.title, stage: await state.worker.stateOf(ticket) })),
-      );
+      const open = (await state.worker.listTickets()).filter((summary) => summary.state === "open");
+      const views = await Promise.all(open.map((summary) => ticketView(state, summary)));
+      state.cache = new Map(open.map((summary, at) => [summary.id, { changeKey: summary.changeKey, view: views[at]! }]));
       next = { ...state.project, tickets: views };
     } catch (error) {
       next = { ...state.project, tickets: state.view.tickets, error: (error as Error).message };
@@ -102,7 +117,7 @@ export async function startDaemon(options: { home: string; port?: number; pollMs
 
   async function open(project: Project): Promise<void> {
     if (projects.has(project.path)) return;
-    const state = { project, worker: new ProjectWorker(project.path), view: { ...project, tickets: [] } };
+    const state = { project, worker: new ProjectWorker(project.path), view: { ...project, tickets: [] }, cache: new Map() };
     projects.set(project.path, state);
     await refresh(state);
   }
@@ -133,14 +148,14 @@ export async function startDaemon(options: { home: string; port?: number; pollMs
   await writeFile(infoFile(home), JSON.stringify({ pid: process.pid, url } satisfies DaemonInfo));
 
   await Promise.all((await listProjects(home)).map(open));
-  const poll = setInterval(() => {
+  const timer = setInterval(() => {
     for (const state of projects.values()) void refresh(state);
   }, pollMs);
 
   return {
     url,
     async close() {
-      clearInterval(poll);
+      clearInterval(timer);
       for (const state of projects.values()) state.worker.stop();
       for (const client of sockets.clients) client.terminate();
       sockets.close();

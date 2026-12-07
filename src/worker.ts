@@ -3,9 +3,13 @@
 import { createJiti } from "jiti";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Ticket, Workflow } from "./workflow.ts";
+import type { Ticket } from "./source.ts";
+import type { Workflow } from "./workflow.ts";
 
-export type RpcCall = { method: "listTickets" } | { method: "stateOf"; ticket: Ticket };
+export type RpcCall =
+  | { method: "listTickets" }
+  | { method: "viewTicket"; ticketId: string }
+  | { method: "stateOf"; ticket: Ticket };
 export type RpcRequest = RpcCall & { id: number };
 
 export type RpcResponse =
@@ -32,6 +36,8 @@ async function handle(request: RpcRequest): Promise<unknown> {
   switch (request.method) {
     case "listTickets":
       return workflow.source.list();
+    case "viewTicket":
+      return workflow.source.view(request.ticketId);
     case "stateOf":
       return workflow.stateOf(request.ticket);
   }

@@ -1,2 +1,7 @@
-export { defineWorkflow, memory } from "./workflow.ts";
-export type { Ticket, TrackerSource, Workflow } from "./workflow.ts";
+export { defineWorkflow } from "./workflow.ts";
+export type { Workflow } from "./workflow.ts";
+export { UnsupportedCapability } from "./source.ts";
+export type { Capability, Comment, NewTicket, TaskSource, Ticket, TicketSummary } from "./source.ts";
+export { memory, type TicketInput } from "./sources/memory.ts";
+export { localMd } from "./sources/local-md.ts";
+export { beads } from "./sources/beads.ts";
