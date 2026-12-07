@@ -13,7 +13,7 @@ import type { StageView } from "./workflow.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
-import { claudeAgentAdapter, hookEvents, launchSettings, projectSettings, titleOf, type AgentAdapter, type HookEvent, type Pty, type SessionView } from "./sessions.ts";
+import { claudeAgentAdapter, hookEvents, launchSettings, MalformedSettings, projectSettings, titleOf, type AgentAdapter, type ClaudeSettings, type HookEvent, type Pty, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
 import { OutOfScope, performTask, type RunScope, type TaskOperation } from "./tasks.ts";
@@ -352,6 +352,8 @@ export async function startDaemon(options: {
     const project = state.project.name;
     const running = activeSession(project, ticket);
     if (running !== undefined) throw new HttpError(409, `ticket ${ticket} already has an active session: ${running.view.url}`);
+    const cwd = await sessionCwd(state, ticket, action.cwd);
+    const settings = await sessionSettings(cwd);
     const id = randomUUID();
     const view: SessionView = {
       id,
@@ -370,11 +372,10 @@ export async function startDaemon(options: {
     const log = join(logDir, `${id}.log`);
     const store = (state.store ??= new RunStore(state.project.path));
     store.startSession({ ...view, log });
-    const cwd = await sessionCwd(state, ticket, action.cwd);
     const pty = adapter.spawn({
       cwd,
       sessionId: id,
-      settings: launchSettings(await projectSettings(cwd), `${url}/api/hooks`),
+      settings,
       ...(action.model === undefined ? {} : { model: action.model }),
       ...withPrompt(action.prompt ?? action.command, ticket),
       env: { WORKBAY_HOME: home, WORKBAY_PROJECT: project, WORKBAY_TICKET: ticket },
@@ -404,6 +405,15 @@ export async function startDaemon(options: {
     });
     void refresh(state);
     return view;
+  }
+
+  async function sessionSettings(cwd: string): Promise<ClaudeSettings> {
+    try {
+      return launchSettings(await projectSettings(cwd), `${url}/api/hooks`);
+    } catch (error) {
+      if (error instanceof MalformedSettings) throw new HttpError(422, error.message);
+      throw error;
+    }
   }
 
   /** The repo, a directory under it, or with `cwd: "worktree"` the ticket's worktree. */
