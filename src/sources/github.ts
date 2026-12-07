@@ -95,9 +95,9 @@ export function github(settings: { repo: string; cwd?: string; run?: RunGh }): T
       throw capabilityError(error);
     }
   };
-  const issue = async (id: string) => JSON.parse(await run(["issue", "view", id, "--json", viewFields])) as GhIssue;
-  const edit = (id: string, flags: string[]) => (flags.length > 0 ? run(["issue", "edit", id, ...flags]) : undefined);
-  const changes = (current: string[], wanted: string[], add: string, remove: string) => [
+  const viewIssue = async (id: string) => JSON.parse(await run(["issue", "view", id, "--json", viewFields])) as GhIssue;
+  const editIssue = (id: string, flags: string[]) => (flags.length > 0 ? run(["issue", "edit", id, ...flags]) : undefined);
+  const changeFlags = (current: string[], wanted: string[], add: string, remove: string) => [
     ...current.filter((name) => !wanted.includes(name)).flatMap((name) => [remove, name]),
     ...wanted.filter((name) => !current.includes(name)).flatMap((name) => [add, name]),
   ];
@@ -108,14 +108,14 @@ export function github(settings: { repo: string; cwd?: string; run?: RunGh }): T
       const out = await run(["issue", "list", "--state", "all", "--limit", "1000", "--json", listFields]);
       return (JSON.parse(out) as GhListed[]).map(summaryOf);
     },
-    view: async (id) => ticketOf(await issue(id)),
+    view: async (id) => ticketOf(await viewIssue(id)),
     async setLabels(id, labels) {
-      const current = (await issue(id)).labels.map((label) => label.name);
-      await edit(id, changes(current, labels, "--add-label", "--remove-label"));
+      const current = (await viewIssue(id)).labels.map((label) => label.name);
+      await editIssue(id, changeFlags(current, labels, "--add-label", "--remove-label"));
     },
     async assign(id, assignees) {
-      const current = (await issue(id)).assignees.map((assignee) => assignee.login);
-      await edit(id, changes(current, assignees, "--add-assignee", "--remove-assignee"));
+      const current = (await viewIssue(id)).assignees.map((assignee) => assignee.login);
+      await editIssue(id, changeFlags(current, assignees, "--add-assignee", "--remove-assignee"));
     },
     async close(id) {
       await run(["issue", "close", id]);
@@ -124,7 +124,7 @@ export function github(settings: { repo: string; cwd?: string; run?: RunGh }): T
       await run(["issue", "comment", id, "--body", body]);
     },
     async edit(id, change) {
-      await edit(id, [
+      await editIssue(id, [
         ...(change.title === undefined ? [] : ["--title", change.title]),
         ...(change.body === undefined ? [] : ["--body", change.body]),
       ]);
