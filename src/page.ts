@@ -132,15 +132,20 @@ function renderProject(project) {
   const focused = new Set();
   for (const ticket of project.tickets) {
     if (ticket.substate === undefined) continue;
-    for (let link = ticket; link !== undefined; link = byId.get(link.parent)) focused.add(link.id);
+    // A parent cycle in the tracker stops the walk at a ticket it already visited.
+    for (let link = ticket; link !== undefined && !focused.has(link.id); link = byId.get(link.parent)) focused.add(link.id);
   }
   const key = (ticket) => project.name + "#" + ticket.id;
+  const placed = new Set();
 
   function nodeOf(ticket) {
+    placed.add(ticket.id);
     const wrap = el("div", "branch");
     const blockers = openBlockers(ticket);
     const hidden = (ticket.state === "closed" && !filters.showClosed) || (filters.hideBlocked && blockers.length > 0);
-    const children = ticket.children.map((id) => byId.get(id)).filter((child) => child !== undefined);
+    // A parent cycle in the tracker stops the walk down at a ticket already in the tree.
+    const children = ticket.children.map((id) => byId.get(id)).filter((child) => child !== undefined && !placed.has(child.id));
+    for (const child of children) placed.add(child.id);
     if (hidden && children.length === 0) return wrap;
 
     const row = el("div", "node");
@@ -227,6 +232,8 @@ function renderProject(project) {
   if (project.error) section.append(el("p", "error", project.error));
   // A ticket whose parent the tracker did not list is a root, so nothing drops out of the tree.
   for (const ticket of project.tickets) if (!byId.has(ticket.parent)) section.append(nodeOf(ticket));
+  // A ticket in a parent cycle reaches no root, so it is a root itself.
+  for (const ticket of project.tickets) if (!placed.has(ticket.id)) section.append(nodeOf(ticket));
   return section;
 }
 
