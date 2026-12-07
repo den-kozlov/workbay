@@ -83,6 +83,17 @@ for (const [name, makeSource] of Object.entries(adapters)) {
       assert.equal(keys.size, 6);
     });
 
+    test("an edit keeps a field it leaves undefined", async () => {
+      const source = await makeSource();
+      const { id } = await source.create({ title: "Kept", body: "old" });
+
+      await source.edit(id, { title: undefined, body: "new" });
+
+      const ticket = await source.view(id);
+      assert.equal(ticket.title, "Kept");
+      assert.equal(ticket.body, "new");
+    });
+
     test("an unknown ticket is an error, not an empty result", async () => {
       const source = await makeSource();
       await assert.rejects(source.view("404"), /404/);

@@ -55,14 +55,21 @@ export function memory(tickets: TicketInput[] | (() => TicketInput[]) = []): Tas
 
   return {
     capabilities,
-    list: async () => all().map((ticket) => summaryOf(view(ticket.id))),
+    async list() {
+      const tickets = all();
+      return tickets.map((ticket) => summaryOf(withReverseLinks(ticket, tickets)));
+    },
     view: async (id) => view(id),
     setLabels: async (id, labels) => write("labels", id, (ticket) => (ticket.labels = [...labels])),
     assign: async (id, assignees) => write("assign", id, (ticket) => (ticket.assignees = [...assignees])),
     close: async (id) => write("close", id, (ticket) => (ticket.state = "closed")),
     comment: async (id, body) =>
       write("comment", id, (ticket) => ticket.comments.push({ author: "workbay", body, createdAt: now() })),
-    edit: async (id, change) => write("edit", id, (ticket) => Object.assign(ticket, change)),
+    edit: async (id, change) =>
+      write("edit", id, (ticket) => {
+        if (change.title !== undefined) ticket.title = change.title;
+        if (change.body !== undefined) ticket.body = change.body;
+      }),
     async create(input) {
       if (!capabilities.create) throw new UnsupportedCapability("memory", "create");
       if (input.parent !== undefined) view(input.parent);
