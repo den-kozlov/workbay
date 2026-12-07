@@ -41,6 +41,10 @@ button:hover{border-color:var(--accent)}
 .actbar button{padding:2px 9px;font-size:12px;background:var(--panel)}
 .actbar .none,.actbar .hint{font-size:12px;color:var(--muted)}
 .actbar .hint{margin-left:auto}
+.now{display:flex;gap:6px;flex-wrap:wrap;align-items:center;min-height:28px;margin-bottom:8px;padding:4px 8px;background:var(--panel);border:1px solid var(--line);border-radius:6px}
+.now .label{font-size:12px;font-weight:600;color:var(--muted)}
+.now .none{font-size:12px;color:var(--muted)}
+.now .run{font:12px var(--mono);padding:1px 8px;border-radius:999px;border:1px solid var(--line);display:flex;gap:6px;align-items:center}
 .kids{margin-left:22px;border-left:1px dashed var(--line);padding-left:6px}
 </style>
 </head>
@@ -51,13 +55,16 @@ button:hover{border-color:var(--accent)}
   <button id="show-closed">Show closed</button>
   <span class="legend">● stage · ⛔ blocker · ▶ session · ⚙ run</span>
 </div>
+<div class="now" id="now"><span class="label">Now</span></div>
 <main id="projects"><p>Loading…</p></main>
 <script>
 const root = document.getElementById("projects");
+const now = document.getElementById("now");
 const filters = { focus: false, hideBlocked: false, showClosed: false };
 const collapsed = new Set();
 let selected;
 let projects = [];
+let runs = [];
 
 function el(tag, className, value) {
   const node = document.createElement(tag);
@@ -164,14 +171,30 @@ function renderProject(project) {
   return section;
 }
 
+/** The Now strip: every active run of every project. */
+function drawNow() {
+  now.replaceChildren(el("span", "label", "Now"));
+  if (runs.length === 0) now.append(el("span", "none", "Nothing running"));
+  for (const run of runs) {
+    const chip = el("span", "run");
+    chip.dataset.project = run.project;
+    chip.dataset.ticket = run.ticket;
+    const dot = el("span", "dot");
+    dot.style.background = colorOf(run.project);
+    chip.append(dot, el("span", "", run.project + " #" + run.ticket + " · ⚙ run · " + run.role + (run.phase ? " · " + run.phase : "")));
+    now.append(chip);
+  }
+}
+
 function draw() {
+  drawNow();
   root.replaceChildren();
   if (projects.length === 0) root.append(el("p", "", "No projects. Run: workbay project add <path>"));
   for (const project of projects) root.append(renderProject(project));
 }
 
 async function load() {
-  projects = await (await fetch("/api/projects")).json();
+  [projects, runs] = await Promise.all([fetch("/api/projects"), fetch("/api/runs")].map(async (response) => (await response).json()));
   draw();
 }
 

@@ -1,13 +1,100 @@
 #!/usr/bin/env -S node --import tsx
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { DaemonAlreadyRunning, runningDaemon, startDaemon } from "./daemon.ts";
 import { workbayHome } from "./home.ts";
 import { addProject, listProjects } from "./registry.ts";
+import type { Ticket } from "./source.ts";
 
 const usage = `Usage:
   workbay daemon [--port <n>]
   workbay project add <path>
-  workbay project list`;
+  workbay project list
+  workbay task view <id> [--json]
+  workbay task comment <id> (--body <text> | --body-file <file>)
+  workbay task edit <id> [--title <text>] [--body <text> | --body-file <file>]
+  workbay task create --title <text> (--body <text> | --body-file <file>) [--parent <id>] [--follow-up-of <id>]
+  workbay task block <id> <blocker>
+The project is --project <name>, or WORKBAY_PROJECT, which a run sets for its agent.`;
+
+class UsageError extends Error {}
+
+function flag(args: string[], name: string): string | undefined {
+  const at = args.indexOf(name);
+  if (at === -1) return undefined;
+  const value = args[at + 1];
+  if (value === undefined) throw new UsageError(`${name} needs a value`);
+  return value;
+}
+
+async function bodyOf(args: string[]): Promise<string | undefined> {
+  const file = flag(args, "--body-file");
+  return file === undefined ? flag(args, "--body") : readFile(file, "utf8");
+}
+
+function formatTicket(ticket: Ticket): string {
+  const lines = [`#${ticket.id} [${ticket.state}] ${ticket.title}`];
+  if (ticket.labels.length > 0) lines.push(`labels: ${ticket.labels.join(", ")}`);
+  if (ticket.parent !== undefined) lines.push(`parent: #${ticket.parent}`);
+  if (ticket.blockedBy.length > 0) lines.push(`blocked by: ${ticket.blockedBy.map((id) => `#${id}`).join(", ")}`);
+  lines.push("", ticket.body);
+  for (const comment of ticket.comments) lines.push("", `--- ${comment.author} ${comment.createdAt}`, comment.body);
+  return lines.join("\n");
+}
+
+/** `workbay task …` goes through the daemon, which owns the project's tracker. */
+async function task(home: string, args: string[]): Promise<number> {
+  const [subcommand, id, other] = args;
+  const project = flag(args, "--project") ?? process.env.WORKBAY_PROJECT;
+  if (project === undefined) throw new UsageError("no project: pass --project <name> or set WORKBAY_PROJECT");
+  const daemon = await runningDaemon(home);
+  if (daemon === undefined) {
+    console.error("Workbay daemon is not running: start it with workbay daemon");
+    return 1;
+  }
+  const call = async (method: string, path: string, body?: object): Promise<unknown> => {
+    const response = await fetch(`${daemon.url}/api/projects/${encodeURIComponent(project)}/tasks${path}`, {
+      method,
+      headers: { "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    if (response.status === 204) return undefined;
+    const result = (await response.json()) as { error?: string };
+    if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
+    return result;
+  };
+  const ticketId = (value: string | undefined) => {
+    if (value === undefined || value.startsWith("--")) throw new UsageError(`task ${subcommand} needs a ticket id`);
+    return encodeURIComponent(value);
+  };
+
+  if (subcommand === "view") {
+    const ticket = (await call("GET", `/${ticketId(id)}`)) as Ticket;
+    console.log(args.includes("--json") ? JSON.stringify(ticket, null, 2) : formatTicket(ticket));
+  } else if (subcommand === "comment") {
+    const body = await bodyOf(args);
+    if (body === undefined) throw new UsageError("task comment needs --body or --body-file");
+    await call("POST", `/${ticketId(id)}/comments`, { body });
+  } else if (subcommand === "edit") {
+    const title = flag(args, "--title");
+    const body = await bodyOf(args);
+    await call("PATCH", `/${ticketId(id)}`, { title, body });
+  } else if (subcommand === "create") {
+    const title = flag(args, "--title");
+    const body = await bodyOf(args);
+    if (title === undefined || body === undefined) throw new UsageError("task create needs --title and --body or --body-file");
+    const followUpOf = flag(args, "--follow-up-of");
+    const full = followUpOf === undefined ? body : `${body}\n\nFollow-up of #${followUpOf}.`;
+    const created = (await call("POST", "", { title, body: full, parent: flag(args, "--parent") })) as { id: string };
+    console.log(created.id);
+  } else if (subcommand === "block") {
+    if (other === undefined) throw new UsageError("task block needs <id> <blocker>");
+    await call("POST", `/${ticketId(id)}/blockers`, { blocker: other });
+  } else {
+    throw new UsageError(`unknown task command: ${subcommand}`);
+  }
+  return 0;
+}
 
 async function main(args: string[]): Promise<number> {
   const home = workbayHome();
@@ -49,6 +136,15 @@ async function main(args: string[]): Promise<number> {
     }
     console.log(`Added ${body.name} (${body.path})`);
     return 0;
+  }
+
+  if (command === "task") {
+    try {
+      return await task(home, args.slice(1));
+    } catch (error) {
+      console.error((error as Error).message);
+      return error instanceof UsageError ? 2 : 1;
+    }
   }
 
   if (command === "project" && subcommand === "list") {

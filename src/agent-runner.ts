@@ -1,0 +1,62 @@
+// AFK agent runs (D12): the daemon hands an agent a prompt in a worktree and
+// reads the signal it ends with, as castle-keep did.
+import { query, type EffortLevel } from "@anthropic-ai/claude-agent-sdk";
+
+export type Signal = "COMPLETE" | "NEEDS-HUMAN";
+
+export interface AgentRun {
+  cwd: string;
+  prompt: string;
+  model: string;
+  effort?: EffortLevel;
+  /** Added to the agent's environment: WORKBAY_PROJECT and WORKBAY_TICKET let `workbay task …` find its ticket. */
+  env: Record<string, string>;
+}
+
+export interface AgentOutcome {
+  /** No signal means the pass ended without finishing; castle-keep runs another pass then. */
+  signal?: Signal;
+  /** What the agent asks the human, from `<needs-human>…</needs-human>`. */
+  question?: string;
+  output: string;
+  sessionId?: string;
+}
+
+export interface AgentRunner {
+  run(run: AgentRun): Promise<AgentOutcome>;
+}
+
+export function signalOf(output: string): Pick<AgentOutcome, "signal" | "question"> {
+  if (output.includes("<promise>NEEDS-HUMAN</promise>")) {
+    const question = /<needs-human>([\s\S]*?)<\/needs-human>/.exec(output)?.[1]?.trim();
+    return question === undefined ? { signal: "NEEDS-HUMAN" } : { signal: "NEEDS-HUMAN", question };
+  }
+  if (output.includes("<promise>COMPLETE</promise>")) return { signal: "COMPLETE" };
+  return {};
+}
+
+/** Runs Claude Code through the Agent SDK; the worktree is the agent's whole world, so permissions are bypassed (D9). */
+export const claudeAgentRunner: AgentRunner = {
+  async run({ cwd, prompt, model, effort, env }) {
+    let output = "";
+    let sessionId: string | undefined;
+    for await (const message of query({
+      prompt,
+      options: {
+        cwd,
+        model,
+        ...(effort === undefined ? {} : { effort }),
+        env: { ...process.env, ...env },
+        permissionMode: "bypassPermissions",
+        allowDangerouslySkipPermissions: true,
+      },
+    })) {
+      sessionId = message.session_id;
+      if (message.type === "result") {
+        if (message.subtype !== "success") throw new Error(`agent run failed: ${message.subtype}`);
+        output = message.result;
+      }
+    }
+    return { output, ...signalOf(output), ...(sessionId === undefined ? {} : { sessionId }) };
+  },
+};

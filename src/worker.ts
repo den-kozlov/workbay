@@ -3,13 +3,18 @@
 import { createJiti } from "jiti";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Ticket } from "./source.ts";
+import type { NewTicket, Ticket } from "./source.ts";
 import type { Workflow } from "./workflow.ts";
 
 export type RpcCall =
   | { method: "listTickets" }
   | { method: "viewTicket"; ticketId: string }
-  | { method: "stateOf"; ticket: Ticket };
+  | { method: "stateOf"; ticket: Ticket }
+  | { method: "runConfig" }
+  | { method: "comment"; ticketId: string; body: string }
+  | { method: "edit"; ticketId: string; change: { title?: string; body?: string } }
+  | { method: "create"; ticket: NewTicket }
+  | { method: "linkBlocker"; ticketId: string; blocker: string };
 export type RpcRequest = RpcCall & { id: number };
 
 export type RpcResponse =
@@ -45,6 +50,18 @@ async function handle(request: RpcRequest): Promise<unknown> {
       return workflow.source.view(request.ticketId);
     case "stateOf":
       return workflow.stateOf(request.ticket);
+    case "runConfig": {
+      const { roles, prompts, prepare } = workflow;
+      return { roles, prompts, prepare };
+    }
+    case "comment":
+      return workflow.source.comment(request.ticketId, request.body);
+    case "edit":
+      return workflow.source.edit(request.ticketId, request.change);
+    case "create":
+      return workflow.source.create(request.ticket);
+    case "linkBlocker":
+      return workflow.source.linkBlocker(request.ticketId, request.blocker);
   }
 }
 

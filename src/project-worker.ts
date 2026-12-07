@@ -1,7 +1,8 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { RpcCall, WorkerMessage } from "./worker.ts";
-import type { Ticket, TicketSummary } from "./source.ts";
+import type { NewTicket, Ticket, TicketSummary } from "./source.ts";
+import type { RunConfig } from "./workflow.ts";
 
 export class ProjectWorker {
   private readonly child: ChildProcess;
@@ -66,6 +67,26 @@ export class ProjectWorker {
 
   stateOf(ticket: Ticket): Promise<string> {
     return this.call({ method: "stateOf", ticket }) as Promise<string>;
+  }
+
+  runConfig(): Promise<RunConfig> {
+    return this.call({ method: "runConfig" }) as Promise<RunConfig>;
+  }
+
+  async comment(id: string, body: string): Promise<void> {
+    await this.call({ method: "comment", ticketId: id, body });
+  }
+
+  async edit(id: string, change: { title?: string; body?: string }): Promise<void> {
+    await this.call({ method: "edit", ticketId: id, change });
+  }
+
+  create(ticket: NewTicket): Promise<{ id: string }> {
+    return this.call({ method: "create", ticket }) as Promise<{ id: string }>;
+  }
+
+  async linkBlocker(id: string, blocker: string): Promise<void> {
+    await this.call({ method: "linkBlocker", ticketId: id, blocker });
   }
 
   stop(): void {
