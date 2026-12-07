@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
+import { FakeAdapter } from "./fake-pty.ts";
 import type { TicketInput } from "../src/sources/memory.ts";
 
 const workflowSource = `import { readFileSync } from "node:fs";
@@ -46,7 +47,8 @@ export async function setTickets(projectPath: string, tickets: TicketInput[]): P
 
 export async function startStand(pollMs = 50): Promise<Stand> {
   const home = await makeHome();
-  const daemon = await startDaemon({ home, pollMs });
+  // Sessions start on a fake PTY, never the real agent.
+  const daemon = await startDaemon({ home, pollMs, adapter: new FakeAdapter() });
   return {
     home,
     daemon,

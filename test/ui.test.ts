@@ -94,6 +94,49 @@ test("Focus: my sessions dims every ticket without a session", async () => {
   assert.deepEqual(await section.locator(".node").evaluateAll((nodes) => nodes.map((node) => node.classList.contains("dim"))), [true]);
 });
 
+test("a ticket with a session shows its sub-state, and Focus keeps only its parent chain bright", async () => {
+  const path = await stand.makeProject("chi", []);
+  await writeFile(
+    join(path, ".workbay", "workflow.ts"),
+    `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({
+  source: memory([
+    { id: "1", title: "Spec", labels: [] },
+    { id: "2", title: "Part", labels: [], parent: "1" },
+    { id: "3", title: "Worked", labels: [], parent: "2" },
+    { id: "4", title: "Aside", labels: [], parent: "1" },
+    { id: "5", title: "Loose", labels: [] },
+  ]),
+  stateOf: () => "needs-triage",
+  transition: () => {},
+  stages: { "needs-triage": { actions: { triage: { label: "Triage", kind: "pty", prompt: "Triage {{TICKET}}" }, note: { label: "Note", to: "ready" } } } },
+});
+`,
+  );
+  await stand.addProject(path);
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="chi"]');
+  await section.locator('.node[data-id="3"]').waitFor();
+
+  await section.locator('.node[data-id="5"]').click();
+  assert.deepEqual(await section.locator(".actbar button").allTextContents(), ["Triage", "Note"]);
+  assert.equal(await section.locator(".actbar").evaluate((bar) => bar.getBoundingClientRect().height), 34);
+  await section.locator('.node[data-id="5"]').click();
+
+  assert.equal((await fetch(`${stand.daemon.url}/api/projects/chi/tickets/3/actions/triage`, { method: "POST" })).status, 201);
+  await section.locator('.node[data-id="3"] .pill.substate').waitFor({ timeout: 3000 });
+  assert.equal(await section.locator('.node[data-id="3"] .pill.substate').textContent(), "▶ session");
+  assert.equal(await section.locator(".pill.substate").count(), 1);
+
+  await page.locator("#focus").click();
+  const dimmed = await section
+    .locator(".node")
+    .evaluateAll((nodes) => nodes.filter((node) => node.classList.contains("dim")).map((node) => (node as HTMLElement).dataset.id));
+  assert.deepEqual(dimmed, ["4", "5"]);
+  await page.close();
+});
+
 test("the action bar shows only under the selected card, and hover moves no row", async () => {
   await stand.addProject(
     await stand.makeProject("upsilon", [ticket("1", "First", ["stage:ready-for-agent"]), ticket("2", "Second"), ticket("3", "Third")]),
