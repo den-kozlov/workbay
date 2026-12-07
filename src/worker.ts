@@ -4,6 +4,7 @@ import { createJiti } from "jiti";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { NewTicket, Ticket } from "./source.ts";
+import { applyPreStart, emitLifecycle, pluginHeaders, type LifecycleEvent, type LifecycleInfo, type PreStartInput } from "./plugin.ts";
 import { stageViews, type Workflow } from "./workflow.ts";
 
 export type RpcCall =
@@ -18,7 +19,10 @@ export type RpcCall =
   | { method: "close"; ticketId: string }
   | { method: "edit"; ticketId: string; change: { title?: string; body?: string } }
   | { method: "create"; ticket: NewTicket }
-  | { method: "linkBlocker"; ticketId: string; blocker: string };
+  | { method: "linkBlocker"; ticketId: string; blocker: string }
+  | { method: "preStart"; input: PreStartInput }
+  | { method: "lifecycle"; event: LifecycleEvent; info: LifecycleInfo[LifecycleEvent] }
+  | { method: "header" };
 export type RpcRequest = RpcCall & { id: number };
 
 export type RpcResponse =
@@ -69,6 +73,12 @@ async function handle(request: RpcRequest): Promise<unknown> {
       const { roles, prompts, gates, prepare, executor } = workflow;
       return { roles, prompts, gates, prepare, executor };
     }
+    case "preStart":
+      return applyPreStart(workflow.plugins ?? [], request.input);
+    case "lifecycle":
+      return emitLifecycle(workflow.plugins ?? [], request.event, request.info as never);
+    case "header":
+      return pluginHeaders(workflow.plugins ?? []);
     case "comment":
       return workflow.source.comment(request.ticketId, request.body);
     case "close":

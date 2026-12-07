@@ -52,10 +52,19 @@ button:hover{border-color:var(--accent)}
 .now .session{font:12px var(--mono);padding:1px 8px;border-radius:999px;border:1px solid var(--line);display:flex;gap:6px;align-items:center;color:inherit;text-decoration:none}
 .now .session.waiting{background:var(--wait);color:#fff;border-color:var(--wait);font-weight:600}
 .now .run{font:12px var(--mono);padding:1px 8px;border-radius:999px;border:1px solid var(--line);display:flex;gap:6px;align-items:center}
+.header{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font:12px var(--mono)}
+.header:empty{display:none}
+.meter{display:flex;gap:5px;align-items:center}
+.meter .bar{width:80px;height:8px;border-radius:4px;background:var(--line);overflow:hidden}
+.meter .fill{height:100%;background:var(--ok)}
+.meter.warn .fill{background:var(--warn)}.meter.stop .fill{background:var(--bad)}
+.badge{padding:0 7px;border-radius:999px;border:1px solid var(--line)}
+.badge.ok{color:var(--ok);border-color:var(--ok)}.badge.warn{color:var(--warn);border-color:var(--warn)}.badge.error{color:var(--bad);border-color:var(--bad)}
 .kids{margin-left:22px;border-left:1px dashed var(--line);padding-left:6px}
 </style>
 </head>
 <body>
+<div class="header" id="header"></div>
 <div class="toolbar">
   <button id="focus" title="Only tickets with an active session, and their parent chains">Focus: my sessions</button>
   <button id="hide-blocked">Hide blocked</button>
@@ -67,12 +76,14 @@ button:hover{border-color:var(--accent)}
 <script>
 const root = document.getElementById("projects");
 const now = document.getElementById("now");
+const headerBar = document.getElementById("header");
 const filters = { focus: false, hideBlocked: false, showClosed: false };
 const collapsed = new Set();
 let selected;
 let projects = [];
 let runs = [];
 let sessions = [];
+let header = { limits: null, plugins: [] };
 
 function el(tag, className, value) {
   const node = document.createElement(tag);
@@ -221,12 +232,44 @@ function drawNow() {
     chip.dataset.ticket = run.ticket;
     const dot = el("span", "dot");
     dot.style.background = colorOf(run.project);
-    chip.append(dot, el("span", "", run.project + " #" + run.ticket + " · ⚙ run · " + run.role + (run.phase ? " · " + run.phase : "")));
+    chip.append(dot, el("span", "", run.project + " #" + run.ticket + " · ⚙ run · " + run.role + (run.phase ? " · " + run.phase : "") + (run.model ? " · " + run.model : "") + (run.note ? " · " + run.note : "")));
     now.append(chip);
   }
 }
 
+function meter({ label, percent, warn, stop, resetsAt }) {
+  const level = percent === undefined ? "" : stop !== undefined && percent >= stop ? " stop" : warn !== undefined && percent >= warn ? " warn" : "";
+  const node = el("span", "meter" + level);
+  node.dataset.label = label;
+  const bar = el("span", "bar");
+  const fill = el("span", "fill");
+  fill.style.width = Math.min(percent ?? 0, 100) + "%";
+  bar.append(fill);
+  node.append(el("span", "", label), bar, el("span", "", percent === undefined ? "?" : percent.toFixed(0) + "%"));
+  if (resetsAt) node.title = "resets " + new Date(resetsAt).toLocaleString();
+  return node;
+}
+
+/** The header: the Claude plan windows, then each plugin's meters, texts and badges. */
+function drawHeader() {
+  headerBar.replaceChildren();
+  const { limits } = header;
+  if (limits) {
+    headerBar.append(meter({ label: "5h", percent: limits.fiveHour.percent, warn: limits.stops.fiveHour - 15, stop: limits.stops.fiveHour, resetsAt: limits.fiveHour.resetsAt }));
+    headerBar.append(meter({ label: "7d", percent: limits.sevenDay.percent, warn: limits.stops.sevenDay - 15, stop: limits.stops.sevenDay, resetsAt: limits.sevenDay.resetsAt }));
+  }
+  for (const { project, plugin, elements } of header.plugins) {
+    for (const element of elements) {
+      const node = element.kind === "meter" ? meter(element) : el("span", element.kind === "badge" ? "badge " + element.level : "text", element.text);
+      node.dataset.plugin = plugin;
+      node.title = node.title || project + " · " + plugin;
+      headerBar.append(node);
+    }
+  }
+}
+
 function draw() {
+  drawHeader();
   drawNow();
   root.replaceChildren();
   if (projects.length === 0) root.append(el("p", "", "No projects. Run: workbay project add <path>"));
@@ -234,7 +277,7 @@ function draw() {
 }
 
 async function load() {
-  [projects, runs, sessions] = await Promise.all([fetch("/api/projects"), fetch("/api/runs"), fetch("/api/now")].map(async (response) => (await response).json()));
+  [projects, runs, sessions, header] = await Promise.all([fetch("/api/projects"), fetch("/api/runs"), fetch("/api/now"), fetch("/api/header")].map(async (response) => (await response).json()));
   draw();
 }
 

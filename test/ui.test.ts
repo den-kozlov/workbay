@@ -179,3 +179,25 @@ export default defineWorkflow({
   await section.locator('.node[data-id="1"] .stage', { hasText: "in-progress" }).waitFor({ timeout: 3000 });
   await page.close();
 });
+
+test("the header shows the plugins' meters and badges", async () => {
+  const path = await stand.makeProject("header", [ticket("1", "One")]);
+  await writeFile(
+    join(path, ".workbay", "workflow.ts"),
+    `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({
+  source: memory(() => []),
+  stateOf: () => "needs-triage",
+  plugins: [{ name: "gauge", header: () => [{ kind: "meter", label: "quota", percent: 80, warn: 70, stop: 90 }, { kind: "badge", text: "pilot on", level: "ok" }] }],
+});
+`,
+  );
+  await stand.addProject(path);
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const meter = page.locator('#header .meter[data-plugin="gauge"]');
+  await meter.waitFor();
+  assert.equal(await meter.textContent(), "quota80%");
+  assert.match(String(await meter.getAttribute("class")), /\bwarn\b/);
+  assert.equal(await page.locator('#header .badge.ok[data-plugin="gauge"]').textContent(), "pilot on");
+});

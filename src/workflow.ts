@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
+import type { Plugin } from "./plugin.ts";
 import type { TaskSource, Ticket } from "./source.ts";
 
 /** A button of a stage. With `to` it moves the ticket to that stage; `kind` and the rest describe a session. */
@@ -35,6 +36,10 @@ export type Role = "planner" | "implementer" | "reviewer" | "merger";
 export interface RoleConfig {
   model: string;
   effort?: EffortLevel;
+  /** The run is cut after this long. */
+  timeoutMs?: number;
+  /** The model by the ticket's label; the first of the ticket's labels found here wins. */
+  byLabel?: Record<string, { model: string; effort?: EffortLevel }>;
 }
 
 export interface Workflow {
@@ -56,6 +61,8 @@ export interface Workflow {
   prepare?: string[];
   /** The executor loop; without it the daemon starts runs only when asked. */
   executor?: ExecutorConfig;
+  /** Executor plugins, in order: `preStart`, `lifecycle`, `header`. */
+  plugins?: Plugin[];
 }
 
 export interface ExecutorConfig {
@@ -77,7 +84,19 @@ export interface StageView {
 export type RunConfig = Pick<Workflow, "roles" | "prompts" | "gates" | "prepare" | "executor">;
 
 const fn = z.custom<(...args: never[]) => unknown>((value) => typeof value === "function", "expected a function");
-const role = z.object({ model: z.string(), effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional() });
+const effort = z.enum(["low", "medium", "high", "xhigh", "max"]).optional();
+const role = z.object({
+  model: z.string(),
+  effort,
+  timeoutMs: z.number().positive().optional(),
+  byLabel: z.record(z.string(), z.object({ model: z.string(), effort })).optional(),
+});
+const plugin = z.object({
+  name: z.string(),
+  preStart: fn.optional(),
+  lifecycle: z.partialRecord(z.enum(["iterationStart", "branchReady", "mergeDone", "iterationEnd", "runEnd"]), fn).optional(),
+  header: fn.optional(),
+});
 
 const actionSchema = z.strictObject({
   label: z.string().optional(),
@@ -114,6 +133,7 @@ const workflowSchema = z
         maxPlannerFailures: z.number().int().positive().optional(),
       })
       .optional(),
+    plugins: z.array(plugin).optional(),
   })
   .superRefine((workflow, context) => {
     if (workflow.transition !== undefined) return;
@@ -147,4 +167,11 @@ export function stageViews(workflow: Workflow): Record<string, StageView> {
       },
     ]),
   );
+}
+
+/** The model and effort of a role for a ticket with these labels: by the first label in `byLabel`, else the role's. */
+export function roleFor(role: RoleConfig, labels: string[]): { model: string; effort?: EffortLevel } {
+  const byLabel = labels.map((label) => role.byLabel?.[label]).find((choice) => choice !== undefined);
+  const { model, effort } = byLabel ?? role;
+  return effort === undefined ? { model } : { model, effort };
 }

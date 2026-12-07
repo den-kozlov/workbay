@@ -6,3 +6,5 @@ export { memory, type TicketInput } from "./sources/memory.ts";
 export { localMd } from "./sources/local-md.ts";
 export { beads } from "./sources/beads.ts";
 export { github, GithubCapabilityError } from "./sources/github.ts";
+export { jev, type JevOptions } from "./plugins/jev.ts";
+export type { HeaderElement, Lifecycle, LifecycleEvent, LifecycleInfo, Plugin, PreStartInput, StartChanges, StartOptions } from "./plugin.ts";

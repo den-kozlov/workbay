@@ -2,6 +2,7 @@
 // planner pick the ones that may run side by side, run an implementer and then
 // a reviewer on each, at most `parallelism` at once, and hand the sound branches
 // to the merger; with no work, wait longer each time.
+import type { LifecycleEvent, LifecycleInfo } from "./plugin.ts";
 
 /** A ready ticket as the planner sees it. */
 export interface ReadyTicket {
@@ -59,6 +60,8 @@ export interface ExecutorHost {
   /** Waits `ms`, or less when the executor stops. */
   idle(ms: number): Promise<void>;
   stopped(): boolean;
+  /** Tells the plugins; never throws. */
+  lifecycle<Event extends LifecycleEvent>(event: Event, info: LifecycleInfo[Event]): Promise<void>;
 }
 
 /** Runs the loop until the host stops; an iteration that does no work waits by `idleWait`. */
@@ -66,6 +69,8 @@ export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Prom
   let idle = 0;
   /** The ready set of the last idle iteration: planning it again would give the same empty plan. */
   let idleKey: string | undefined;
+  /** Iterations that planned, for the plugins' lifecycle. */
+  let iteration = 0;
   while (!host.stopped()) {
     // A failed poll or a worker that will not load is an iteration without work.
     const worked = await iterate().catch(() => false);
@@ -76,6 +81,7 @@ export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Prom
     await host.idle(idleWait(idle, baseMs));
     idle++;
   }
+  await host.lifecycle("runEnd", {});
 
   async function iterate(): Promise<boolean> {
     const ready = await host.ready();
@@ -83,6 +89,16 @@ export async function runExecutor(host: ExecutorHost, baseMs = baseIdleMs): Prom
     const key = readySetKey(ready);
     if (key === idleKey) return false;
     const { parallelism, maxPlannerFailures } = await host.settings();
+    const info = { iteration: ++iteration };
+    await host.lifecycle("iterationStart", info);
+    try {
+      return await planAndImplement(ready, key, parallelism, maxPlannerFailures);
+    } finally {
+      await host.lifecycle("iterationEnd", info);
+    }
+  }
+
+  async function planAndImplement(ready: ReadyTicket[], key: string, parallelism: number, maxPlannerFailures: number): Promise<boolean> {
     const readyIds = new Set(ready.map((ticket) => ticket.id));
     let plan: string[] | undefined;
     for (let attempt = 0; attempt < maxPlannerFailures && plan === undefined && !host.stopped(); attempt++) {

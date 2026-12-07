@@ -9,7 +9,7 @@ export type RunStatus = "running" | "complete" | "needs-human" | "incomplete" | 
 export type RunEvent =
   | { type: "run-start"; run: string; ticket: string; role: string }
   | { type: "phase"; run: string; phase: "create" | "agent" }
-  | { type: "agent-start"; run: string; role: string; model: string }
+  | { type: "agent-start"; run: string; role: string; model: string; note?: string }
   | { type: "agent-end"; run: string; signal?: Signal; question?: string }
   | { type: "agent-commits"; run: string; commits: string[] }
   | { type: "run-end"; run: string; status: RunStatus; error?: string };
@@ -23,6 +23,8 @@ export interface RunView {
   status: RunStatus;
   phase?: string;
   model?: string;
+  /** A plugin's line on the agent row. */
+  note?: string;
   branch?: string;
   startedAt: string;
 }
