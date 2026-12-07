@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 export interface Ticket {
   id: string;
   title: string;
@@ -14,7 +16,22 @@ export interface Workflow {
   stateOf(ticket: Ticket): string;
 }
 
+const fn = z.custom<(...args: never[]) => unknown>((value) => typeof value === "function", "expected a function");
+
+const workflowSchema = z.object({
+  source: z.object({ list: fn }),
+  stateOf: fn,
+});
+
+export class WorkflowError extends Error {}
+
+/** Throws a WorkflowError naming the path of each wrong field, e.g. `workflow.source.list: expected a function`. */
 export function defineWorkflow(workflow: Workflow): Workflow {
+  const result = workflowSchema.safeParse(workflow);
+  if (!result.success) {
+    const lines = result.error.issues.map((issue) => `${["workflow", ...issue.path].join(".")}: ${issue.message}`);
+    throw new WorkflowError(lines.join("\n"));
+  }
   return workflow;
 }
 

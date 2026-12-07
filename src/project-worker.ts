@@ -36,6 +36,11 @@ export class ProjectWorker {
     });
   }
 
+  /** Resolves once workflow.ts has loaded; rejects with the load error when it does not. */
+  loaded(): Promise<void> {
+    return this.ready;
+  }
+
   private async call(request: RpcCall): Promise<unknown> {
     await this.ready;
     if (this.exited !== undefined) throw this.exited;

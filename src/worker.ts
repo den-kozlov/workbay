@@ -24,9 +24,14 @@ const jiti = createJiti(import.meta.url, {
   moduleCache: false,
   alias: { workbay: fileURLToPath(new URL("./index.ts", import.meta.url)) },
 });
-const workflow = await jiti.import<Workflow>(join(projectPath, ".workbay", "workflow.ts"), {
-  default: true,
-});
+let workflow: Workflow;
+try {
+  workflow = await jiti.import<Workflow>(join(projectPath, ".workbay", "workflow.ts"), { default: true });
+} catch (error) {
+  // The message alone (a syntax error, a zod path) reaches the operator; the stack is noise there.
+  process.stderr.write((error as Error).message);
+  process.exit(1);
+}
 
 async function handle(request: RpcRequest): Promise<unknown> {
   switch (request.method) {

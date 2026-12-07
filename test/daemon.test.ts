@@ -81,3 +81,83 @@ setTimeout(() => process.exit(3), 100);
   const epsilon = ((await stand.projects()) as { name: string; error?: string }[]).find((p) => p.name === "epsilon");
   assert.match(epsilon?.error ?? "", /workflow worker exited with code 3/);
 });
+
+type View = { name: string; error?: string; configError?: string; tickets: { stage: string }[] };
+
+async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, ms = 5000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await read();
+    if (done(value) || Date.now() > deadline) return value;
+    await sleep(50);
+  }
+}
+
+const viewOf = (name: string) => async () => ((await stand.projects()) as View[]).find((p) => p.name === name);
+
+function workflowWithPrefix(prefix: string): string {
+  return `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({
+  source: memory([{ id: "1", title: "One", labels: ["${prefix}x"], state: "open" }]),
+  stateOf: (ticket) => ticket.labels[0],
+});
+`;
+}
+
+test("a saved workflow.ts is picked up without restarting the daemon", async () => {
+  const path = await stand.makeProject("zeta", []);
+  const file = join(path, ".workbay", "workflow.ts");
+  await writeFile(file, workflowWithPrefix("old-"));
+  await stand.addProject(path);
+
+  await writeFile(file, workflowWithPrefix("new-"));
+
+  const zeta = await until(viewOf("zeta"), (view) => view?.tickets[0]?.stage === "new-x");
+  assert.deepEqual(zeta?.tickets, [{ id: "1", title: "One", stage: "new-x" }]);
+});
+
+test("a broken workflow.ts keeps the last good version and shows why, until it is fixed", async () => {
+  const path = await stand.makeProject("eta", []);
+  const file = join(path, ".workbay", "workflow.ts");
+  await writeFile(file, workflowWithPrefix("good-"));
+  await stand.addProject(path);
+
+  await writeFile(file, `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({ source: memory([]), stateOf: 42 });
+`);
+  let eta = await until(viewOf("eta"), (view) => view?.configError !== undefined);
+  assert.match(eta?.configError ?? "", /workflow\.stateOf: expected a function/);
+  assert.deepEqual(eta?.tickets, [{ id: "1", title: "One", stage: "good-x" }]);
+
+  await writeFile(file, "export default {{{ syntax");
+  eta = await until(viewOf("eta"), (view) => view?.configError !== undefined && !view.configError.includes("stateOf"));
+  assert.ok(eta?.configError);
+  assert.deepEqual(eta?.tickets, [{ id: "1", title: "One", stage: "good-x" }]);
+
+  await writeFile(file, workflowWithPrefix("fixed-"));
+  eta = await until(viewOf("eta"), (view) => view?.tickets[0]?.stage === "fixed-x");
+  assert.equal(eta?.configError, undefined);
+  assert.equal(eta?.error, undefined);
+});
+
+test("a dying worker of one project leaves the other project's worker running", async () => {
+  const dying = await stand.makeProject("theta", []);
+  await writeFile(
+    join(dying, ".workbay", "workflow.ts"),
+    `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({ source: memory([]), stateOf: () => "none" });
+setTimeout(() => process.exit(4), 100);
+`,
+  );
+  const healthy = await stand.makeProject("iota", [ticket("1", "Before")]);
+  await stand.addProject(dying);
+  await stand.addProject(healthy);
+  await until(viewOf("theta"), (view) => view?.error !== undefined);
+
+  await stand.setTickets(healthy, [ticket("1", "After", ["stage:in-progress"])]);
+
+  const iota = await until(viewOf("iota"), (view) => view?.tickets[0]?.stage === "in-progress");
+  assert.deepEqual(iota?.tickets, [{ id: "1", title: "After", stage: "in-progress" }]);
+  assert.equal(iota?.error, undefined);
+  assert.match((await viewOf("theta")())?.error ?? "", /exited with code 4/);
+});

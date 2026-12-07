@@ -1,3 +1,4 @@
+import { watch, type FSWatcher } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -16,6 +17,8 @@ export interface TicketView {
 export interface ProjectView extends Project {
   tickets: TicketView[];
   error?: string;
+  /** Set while a saved workflow.ts fails to load; the project runs on its last good version. */
+  configError?: string;
 }
 
 export interface DaemonInfo {
@@ -64,14 +67,24 @@ interface ProjectState {
   project: Project;
   worker: ProjectWorker;
   view: ProjectView;
+  configError?: string;
+  watcher?: FSWatcher;
+  reloadTimer?: NodeJS.Timeout;
+  reloads: number;
 }
 
-export async function startDaemon(options: { home: string; port?: number; pollMs?: number }): Promise<Daemon> {
-  const { home, port = 0, pollMs = 5000 } = options;
+export async function startDaemon(options: {
+  home: string;
+  port?: number;
+  pollMs?: number;
+  reloadDebounceMs?: number;
+}): Promise<Daemon> {
+  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100 } = options;
   const running = await runningDaemon(home);
   if (running !== undefined) throw new DaemonAlreadyRunning(running);
 
   const projects = new Map<string, ProjectState>();
+  let closed = false;
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => sendJson(response, 500, { error: String(error) }));
   });
@@ -83,17 +96,21 @@ export async function startDaemon(options: { home: string; port?: number; pollMs
   }
 
   async function refresh(state: ProjectState): Promise<void> {
+    const { worker } = state;
     let next: ProjectView;
     try {
-      const tickets = await state.worker.listTickets();
+      const tickets = await worker.listTickets();
       const open = tickets.filter((ticket) => ticket.state === "open");
       const views = await Promise.all(
-        open.map(async (ticket) => ({ id: ticket.id, title: ticket.title, stage: await state.worker.stateOf(ticket) })),
+        open.map(async (ticket) => ({ id: ticket.id, title: ticket.title, stage: await worker.stateOf(ticket) })),
       );
       next = { ...state.project, tickets: views };
     } catch (error) {
+      // A reload stopped this worker mid-call; the new worker's refresh has the answer.
+      if (state.worker !== worker) return;
       next = { ...state.project, tickets: state.view.tickets, error: (error as Error).message };
     }
+    if (state.configError !== undefined) next.configError = state.configError;
     if (JSON.stringify(next) !== JSON.stringify(state.view)) {
       state.view = next;
       broadcast({ type: "tickets-changed", project: state.project.name });
@@ -102,8 +119,42 @@ export async function startDaemon(options: { home: string; port?: number; pollMs
 
   async function open(project: Project): Promise<void> {
     if (projects.has(project.path)) return;
-    const state = { project, worker: new ProjectWorker(project.path), view: { ...project, tickets: [] } };
+    const state: ProjectState = { project, worker: new ProjectWorker(project.path), view: { ...project, tickets: [] }, reloads: 0 };
     projects.set(project.path, state);
+    watchWorkflow(state);
+    await refresh(state);
+  }
+
+  function watchWorkflow(state: ProjectState): void {
+    try {
+      state.watcher = watch(join(state.project.path, ".workbay"), () => {
+        clearTimeout(state.reloadTimer);
+        state.reloadTimer = setTimeout(() => void reload(state), reloadDebounceMs);
+      });
+    } catch (error) {
+      // No .workbay/ to watch: the worker's load error already tells the operator.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  /** Swaps in a worker on the saved workflow.ts; when it fails to load, the last good worker keeps running. */
+  async function reload(state: ProjectState): Promise<void> {
+    const attempt = ++state.reloads;
+    const next = new ProjectWorker(state.project.path);
+    try {
+      await next.loaded();
+    } catch (error) {
+      next.stop();
+      if (attempt !== state.reloads) return;
+      state.configError = (error as Error).message;
+      return refresh(state);
+    }
+    // A later save started its own reload while this one loaded: that one wins.
+    if (attempt !== state.reloads || closed) return next.stop();
+    const previous = state.worker;
+    state.worker = next;
+    state.configError = undefined;
+    previous.stop();
     await refresh(state);
   }
 
@@ -140,8 +191,13 @@ export async function startDaemon(options: { home: string; port?: number; pollMs
   return {
     url,
     async close() {
+      closed = true;
       clearInterval(poll);
-      for (const state of projects.values()) state.worker.stop();
+      for (const state of projects.values()) {
+        state.watcher?.close();
+        clearTimeout(state.reloadTimer);
+        state.worker.stop();
+      }
       for (const client of sockets.clients) client.terminate();
       sockets.close();
       await new Promise((resolve) => server.close(resolve));

@@ -32,6 +32,7 @@ async function render() {
     const section = document.createElement("section");
     section.dataset.project = project.name;
     section.append(text("h2", "project", project.name));
+    if (project.configError) section.append(text("p", "error config-error", "Config broken, running last good version: " + project.configError));
     if (project.error) section.append(text("p", "error", project.error));
     for (const ticket of project.tickets) {
       const row = document.createElement("div");
