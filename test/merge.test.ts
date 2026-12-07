@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
 import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
-import { startDaemon, type Daemon } from "../src/daemon.ts";
+import { startDaemon, verdictOf, type Daemon } from "../src/daemon.ts";
 import type { Ticket } from "../src/source.ts";
 import { makeHome, makeProject } from "./stand.ts";
 
@@ -121,4 +121,9 @@ test("implement → review → merge → close: the orchestrator closes merged t
   await assert.rejects(git(repo, "merge-base", "--is-ancestor", "workbay/ticket-3", "main"));
   assert.equal((await git(join(worktree, "3"), "log", "-1", "--format=%s")).stdout.trim(), "feat: ticket 3", "the reviewer's commit is undone");
   assert.deepEqual(two.labels, ["ready"], "no stage changes");
+});
+
+test("a reviewer output without a verdict blocks the branch", () => {
+  assert.deepEqual(verdictOf("Looks fine to me."), { sound: false, note: "the reviewer gave no verdict" });
+  assert.deepEqual(verdictOf("<architecture> sound </architecture>"), { sound: true, note: "" });
 });

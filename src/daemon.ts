@@ -193,8 +193,9 @@ type Ending = Pick<AgentOutcome, "signal" | "question">;
 
 /** The step's template with `{{GATES}}` and the given placeholders filled in. */
 function fill(template: string, config: RunConfig, values: Record<string, string>): string {
-  const gates = (config.gates ?? []).join(" && ");
-  return Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{{${name}}}`, value), template.replaceAll("{{GATES}}", gates));
+  let text = template.replaceAll("{{GATES}}", (config.gates ?? []).join(" && "));
+  for (const [name, value] of Object.entries(values)) text = text.replaceAll(`{{${name}}}`, value);
+  return text;
 }
 
 /** `<architecture>sound|blocked</architecture>` with its `<architecture-note>`; no verdict counts as blocked. */
@@ -615,8 +616,10 @@ export async function startDaemon(options: {
     const repo = state.project.path;
     const merged = (ticket: string) =>
       execFileAsync("git", ["merge-base", "--is-ancestor", `refs/heads/${branchOf(ticket)}`, "HEAD"], { cwd: repo }).then(() => true, () => false);
-    const pending = [];
-    for (const { ticket } of tickets) if (!(await merged(ticket))) pending.push({ ticket, branch: branchOf(ticket) });
+    const pending: { ticket: string; branch: string }[] = [];
+    for (const { ticket } of tickets) {
+      if (!(await merged(ticket))) pending.push({ ticket, branch: branchOf(ticket) });
+    }
     if (pending.length > 0) {
       broadcast({ type: "executor", project: state.project.name, event: "merge", tickets: pending.map(({ ticket }) => ticket) });
       await runner.run({
@@ -666,7 +669,8 @@ export async function startDaemon(options: {
         mcpUrl: `${url}/api/runs/${run}/mcp`,
       });
       const { signal, question } = outcome;
-      publish({ type: "agent-end", run, ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) });
+      const ending: Ending = { ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) };
+      publish({ type: "agent-end", run, ...ending });
 
       const artifacts = await env.collect(outcome);
       publish({ type: "agent-commits", run, commits: artifacts.commits });
@@ -675,12 +679,11 @@ export async function startDaemon(options: {
         status: view.status,
         ended_at: new Date().toISOString(),
         diff: artifacts.diff,
-        ...(signal === undefined ? {} : { signal }),
-        ...(question === undefined ? {} : { question }),
+        ...ending,
         ...(outcome.sessionId === undefined ? {} : { session_id: outcome.sessionId }),
       });
       publish({ type: "run-end", run, status: view.status });
-      return { ...(signal === undefined ? {} : { signal }), ...(question === undefined ? {} : { question }) };
+      return ending;
     } catch (error) {
       view.status = "failed";
       const message = (error as Error).message;
