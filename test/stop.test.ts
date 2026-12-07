@@ -117,6 +117,16 @@ test("the executor waits for the operator: it starts on start, not on its own", 
   runner.release.resolve();
 });
 
+test("two starts at once: one 202, one 409, and the planner runs once", async () => {
+  const { runner, start } = await stand(["1"]);
+  const statuses = (await Promise.all([start(), start()])).map(({ status }) => status).sort();
+  assert.deepEqual(statuses, [202, 409]);
+  await until(() => runner.implemented.length === 1, "the implementer");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(runner.plans, 1);
+  runner.release.resolve();
+});
+
 test("soft stop: no new agent starts, the running ones finish, the merge runs, the executor stops", async () => {
   const { repo, runner, start, stop, executor } = await stand(["1", "2", "3"]);
   await start();
