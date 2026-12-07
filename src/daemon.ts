@@ -353,13 +353,7 @@ export async function startDaemon(options: {
     const running = activeSession(project, ticket);
     if (running !== undefined) throw new HttpError(409, `ticket ${ticket} already has an active session: ${running.view.url}`);
     const cwd = await sessionCwd(state, ticket, action.cwd);
-    let settings: ClaudeSettings;
-    try {
-      settings = launchSettings(await projectSettings(cwd), `${url}/api/hooks`);
-    } catch (error) {
-      if (error instanceof MalformedSettings) throw new HttpError(422, error.message);
-      throw error;
-    }
+    const settings = await sessionSettings(cwd);
     const id = randomUUID();
     const view: SessionView = {
       id,
@@ -411,6 +405,15 @@ export async function startDaemon(options: {
     });
     void refresh(state);
     return view;
+  }
+
+  async function sessionSettings(cwd: string): Promise<ClaudeSettings> {
+    try {
+      return launchSettings(await projectSettings(cwd), `${url}/api/hooks`);
+    } catch (error) {
+      if (error instanceof MalformedSettings) throw new HttpError(422, error.message);
+      throw error;
+    }
   }
 
   /** The repo, a directory under it, or with `cwd: "worktree"` the ticket's worktree. */

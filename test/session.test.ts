@@ -314,7 +314,8 @@ test("a malformed .claude/settings.json answers 422 naming the file and starts n
   try {
     const response = await startTriage("5");
     assert.equal(response.status, 422);
-    assert.match(((await response.json()) as { error: string }).error, new RegExp(file.replaceAll(/[.\\/]/g, "\\$&")));
+    const { error } = (await response.json()) as { error: string };
+    assert.ok(error.includes(file), error);
   } finally {
     await rm(join(repo, ".claude"), { recursive: true });
   }
