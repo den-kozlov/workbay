@@ -44,8 +44,14 @@ export interface Workflow {
   /** Moves the ticket to the stage `to` with the tracker's primitives. */
   transition?(context: StageContext & { to: string }): unknown;
   roles?: Partial<Record<Role, RoleConfig>>;
-  /** Prompt templates by step; `{{TICKET}}` stands for the ticket id, `{{TICKETS}}` in `plan` for the ready tickets as JSON. */
-  prompts?: { plan?: string; implement?: string };
+  /**
+   * Prompt templates by step; `{{TICKET}}` stands for the ticket id, `{{TICKETS}}` in `plan` for the ready tickets as JSON,
+   * `{{BRANCHES}}` in `merge` for the branches to merge as JSON, `{{GATES}}` in `review` and `merge` for the gates.
+   * Without `review` the branches go to the merger unreviewed; without `merge` they stay to the operator.
+   */
+  prompts?: { plan?: string; implement?: string; review?: string; merge?: string };
+  /** The project's checks (`npm test`), which the reviewer and the merger run. */
+  gates?: string[];
   /** Shell commands run in a new worktree before the agent starts. */
   prepare?: string[];
   /** The executor loop; without it the daemon starts runs only when asked. */
@@ -68,7 +74,7 @@ export interface StageView {
 }
 
 /** The plain-data part of a workflow, which the worker hands to the daemon. */
-export type RunConfig = Pick<Workflow, "roles" | "prompts" | "prepare" | "executor">;
+export type RunConfig = Pick<Workflow, "roles" | "prompts" | "gates" | "prepare" | "executor">;
 
 const fn = z.custom<(...args: never[]) => unknown>((value) => typeof value === "function", "expected a function");
 const role = z.object({ model: z.string(), effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional() });
@@ -98,7 +104,8 @@ const workflowSchema = z
     stages: z.record(z.string(), stageSchema).optional(),
     transition: fn.optional(),
     roles: z.object({ planner: role, implementer: role, reviewer: role, merger: role }).partial().optional(),
-    prompts: z.object({ plan: z.string(), implement: z.string() }).partial().optional(),
+    prompts: z.object({ plan: z.string(), implement: z.string(), review: z.string(), merge: z.string() }).partial().optional(),
+    gates: z.array(z.string()).optional(),
     prepare: z.array(z.string()).optional(),
     executor: z
       .strictObject({

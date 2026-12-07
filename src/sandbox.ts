@@ -35,6 +35,8 @@ export interface Env {
 export interface SandboxProvider {
   /** Makes (or reopens) the ticket's environment and runs `prepare` in it. */
   create(ticket: { project: string; repo: string; id: string; prepare: string[] }): Promise<Env>;
+  /** Removes the ticket's environment, if any, and its branch. */
+  remove(ticket: { project: string; repo: string; id: string }): Promise<void>;
 }
 
 export function branchOf(ticket: string): string {
@@ -85,6 +87,14 @@ export function worktreeProvider(root: string): SandboxProvider {
           await git("worktree", "remove", "--force", path);
         },
       };
+    },
+    async remove({ project, repo, id }) {
+      const path = join(root, project, id);
+      const git = (...args: string[]) => execFileAsync("git", args, { cwd: repo });
+      if (await access(path).then(() => true, () => false)) await git("worktree", "remove", "--force", path);
+      const branch = branchOf(id);
+      const branchExists = await git("rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).then(() => true, () => false);
+      if (branchExists) await git("branch", "-D", branch);
     },
   };
 }

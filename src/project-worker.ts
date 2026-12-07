@@ -89,6 +89,10 @@ export class ProjectWorker {
     await this.call({ method: "comment", ticketId: id, body });
   }
 
+  async close(id: string): Promise<void> {
+    await this.call({ method: "close", ticketId: id });
+  }
+
   async edit(id: string, change: { title?: string; body?: string }): Promise<void> {
     await this.call({ method: "edit", ticketId: id, change });
   }

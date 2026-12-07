@@ -15,6 +15,7 @@ export type RpcCall =
   | { method: "enter"; ticket: Ticket; stage: string }
   | { method: "runConfig" }
   | { method: "comment"; ticketId: string; body: string }
+  | { method: "close"; ticketId: string }
   | { method: "edit"; ticketId: string; change: { title?: string; body?: string } }
   | { method: "create"; ticket: NewTicket }
   | { method: "linkBlocker"; ticketId: string; blocker: string };
@@ -65,11 +66,13 @@ async function handle(request: RpcRequest): Promise<unknown> {
       await workflow.stages?.[request.stage]?.onEnter?.({ ticket: request.ticket, source: workflow.source });
       return null;
     case "runConfig": {
-      const { roles, prompts, prepare, executor } = workflow;
-      return { roles, prompts, prepare, executor };
+      const { roles, prompts, gates, prepare, executor } = workflow;
+      return { roles, prompts, gates, prepare, executor };
     }
     case "comment":
       return workflow.source.comment(request.ticketId, request.body);
+    case "close":
+      return workflow.source.close(request.ticketId);
     case "edit":
       return workflow.source.edit(request.ticketId, request.change);
     case "create":
