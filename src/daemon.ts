@@ -7,6 +7,7 @@ import { WebSocketServer } from "ws";
 import { page } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
 import type { TicketSummary } from "./source.ts";
+import type { StageView } from "./workflow.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
@@ -30,6 +31,8 @@ export interface TicketView {
 
 export interface ProjectView extends Project {
   tickets: TicketView[];
+  /** The stages workflow.ts describes, with their action buttons. */
+  stages: Record<string, StageView>;
   error?: string;
   /** Set while a saved workflow.ts fails to load; the project runs on its last good version. */
   configError?: string;
@@ -77,6 +80,8 @@ function sendJson(response: ServerResponse, status: number, body: unknown): void
   response.end(JSON.stringify(body));
 }
 
+const actionPath = /^\/api\/projects\/([^/]+)\/tickets\/([^/]+)\/actions\/([^/]+)$/;
+
 function readWorkflow(projectPath: string): Promise<string | undefined> {
   return readFile(join(projectPath, ".workbay", "workflow.ts"), "utf8").catch(() => undefined);
 }
@@ -93,6 +98,11 @@ interface ProjectState {
   reloads: number;
   /** The last viewed ticket by id, with its stage: viewed again only when its `changeKey` changes. */
   cache: Map<string, { changeKey: string; view: TicketView }>;
+  /** The last stage seen of each ticket; it outlives reloads, so a reload fires no onEnter. */
+  entered: Map<string, string>;
+  /** Until the first poll ends, a ticket's stage is where it already was, not a stage it enters. */
+  polled: boolean;
+  stages: Record<string, StageView>;
   /** The poll in flight: a poll that comes while one runs waits for it instead of reading the tracker again. */
   polling?: Promise<void>;
 }
@@ -125,10 +135,14 @@ export async function startDaemon(options: {
     const ticket = await worker.viewTicket(summary.id);
     const { id, title, labels, assignees, parent, children, blockedBy, blocking, updatedAt } = ticket;
     const followUpOf = /follow-up of #(\S+?)[.,;:)]?(?:\s|$)/i.exec(ticket.body)?.[1];
+    const stage = await worker.stateOf(ticket);
+    const before = state.entered.get(id);
+    state.entered.set(id, stage);
+    if (state.polled && before !== stage) await worker.enter(ticket, stage);
     return {
       id,
       title,
-      stage: await worker.stateOf(ticket),
+      stage,
       state: ticket.state,
       labels,
       assignees,
@@ -161,10 +175,11 @@ export async function startDaemon(options: {
       // A reload swapped the worker while this poll ran; the new worker's poll has the answer.
       if (state.worker !== worker) return;
       state.cache = new Map(summaries.map((summary, at) => [summary.id, { changeKey: summary.changeKey, view: views[at]! }]));
-      next = { ...state.project, tickets: views };
+      state.polled = true;
+      next = { ...state.project, tickets: views, stages: state.stages };
     } catch (error) {
       if (state.worker !== worker) return;
-      next = { ...state.project, tickets: state.view.tickets, error: (error as Error).message };
+      next = { ...state.project, tickets: state.view.tickets, stages: state.stages, error: (error as Error).message };
     }
     if (state.configError !== undefined) next.configError = state.configError;
     if (JSON.stringify(next) !== JSON.stringify(state.view)) {
@@ -179,12 +194,17 @@ export async function startDaemon(options: {
       project,
       source: await readWorkflow(project.path),
       worker: new ProjectWorker(project.path),
-      view: { ...project, tickets: [] },
+      view: { ...project, tickets: [], stages: {} },
       reloads: 0,
       cache: new Map(),
+      entered: new Map(),
+      polled: false,
+      stages: {},
     };
     projects.set(project.path, state);
     watchWorkflow(state);
+    // A worker that fails to load leaves no stages; the poll reports its error.
+    state.stages = await state.worker.stages().catch(() => ({}));
     await refresh(state);
   }
 
@@ -210,8 +230,9 @@ export async function startDaemon(options: {
     state.source = source;
     const attempt = ++state.reloads;
     const next = new ProjectWorker(state.project.path);
+    let stages: Record<string, StageView>;
     try {
-      await next.loaded();
+      stages = await next.stages();
     } catch (error) {
       next.stop();
       if (attempt !== state.reloads) return;
@@ -222,6 +243,7 @@ export async function startDaemon(options: {
     if (attempt !== state.reloads || closed) return next.stop();
     const previous = state.worker;
     state.worker = next;
+    state.stages = stages;
     state.configError = undefined;
     // The new workflow may stage the same tickets differently, so no cached view carries over.
     state.cache = new Map();
@@ -246,6 +268,20 @@ export async function startDaemon(options: {
       const project = await addProject(home, path);
       await open(project);
       json(201, projects.get(project.path)?.view);
+    } else if (request.method === "POST" && actionPath.test(request.url ?? "")) {
+      const [, name, ticketId, actionId] = (request.url ?? "").match(actionPath)!.map(decodeURIComponent);
+      const state = [...projects.values()].find((candidate) => candidate.project.name === name);
+      if (state === undefined) return json(404, { error: `no project ${name}` });
+      const stage = state.view.tickets.find((ticket) => ticket.id === ticketId)?.stage;
+      if (stage === undefined) return json(404, { error: `no ticket ${ticketId} in ${name}` });
+      const action = state.stages[stage]?.actions.find((candidate) => candidate.id === actionId);
+      if (action === undefined) return json(404, { error: `no action ${actionId} in stage ${stage}` });
+      if (action.to === undefined) return json(501, { error: "actions that start a session are not built yet" });
+      await state.worker.transition(ticketId!, action.to);
+      // A poll in flight read the tracker before the write; this one reads it after.
+      await state.polling;
+      await refresh(state);
+      json(200, state.view);
     } else {
       json(404, { error: "not found" });
     }

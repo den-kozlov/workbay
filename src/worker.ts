@@ -4,12 +4,15 @@ import { createJiti } from "jiti";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Ticket } from "./source.ts";
-import type { Workflow } from "./workflow.ts";
+import { stageViews, type Workflow } from "./workflow.ts";
 
 export type RpcCall =
   | { method: "listTickets" }
   | { method: "viewTicket"; ticketId: string }
-  | { method: "stateOf"; ticket: Ticket };
+  | { method: "stateOf"; ticket: Ticket }
+  | { method: "stages" }
+  | { method: "transition"; ticketId: string; to: string }
+  | { method: "enter"; ticket: Ticket; stage: string };
 export type RpcRequest = RpcCall & { id: number };
 
 export type RpcResponse =
@@ -45,6 +48,17 @@ async function handle(request: RpcRequest): Promise<unknown> {
       return workflow.source.view(request.ticketId);
     case "stateOf":
       return workflow.stateOf(request.ticket);
+    case "stages":
+      return stageViews(workflow);
+    case "transition": {
+      if (workflow.transition === undefined) throw new Error("the workflow defines no transition");
+      const ticket = await workflow.source.view(request.ticketId);
+      await workflow.transition({ ticket, source: workflow.source, to: request.to });
+      return null;
+    }
+    case "enter":
+      await workflow.stages?.[request.stage]?.onEnter?.({ ticket: request.ticket, source: workflow.source });
+      return null;
   }
 }
 

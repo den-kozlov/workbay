@@ -136,9 +136,23 @@ function renderProject(project) {
     wrap.append(row);
 
     if (key(ticket) === selected) {
-      // The workflow defines no stage actions yet; the bar keeps its place and height for them.
+      // The bar keeps its place and height whether the stage has actions or not.
       const bar = el("div", "actbar");
-      bar.append(el("span", "none", "No actions in this stage"), el("span", "hint", ticket.stage));
+      const actions = project.stages[ticket.stage]?.actions ?? [];
+      if (actions.length === 0) bar.append(el("span", "none", "No actions in this stage"));
+      for (const action of actions) {
+        const button = el("button", "action", action.label);
+        button.dataset.action = action.id;
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          const path = [project.name, "tickets", ticket.id, "actions", action.id].map(encodeURIComponent).join("/");
+          const response = await fetch("/api/projects/" + path, { method: "POST" });
+          if (!response.ok) alert((await response.json()).error);
+          button.disabled = false;
+        });
+        bar.append(button);
+      }
+      bar.append(el("span", "hint", ticket.stage));
       wrap.append(bar);
     }
     if (children.length > 0 && open) {

@@ -2,6 +2,7 @@ import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { RpcCall, WorkerMessage } from "./worker.ts";
 import type { Ticket, TicketSummary } from "./source.ts";
+import type { StageView } from "./workflow.ts";
 
 export class ProjectWorker {
   private readonly child: ChildProcess;
@@ -66,6 +67,18 @@ export class ProjectWorker {
 
   stateOf(ticket: Ticket): Promise<string> {
     return this.call({ method: "stateOf", ticket }) as Promise<string>;
+  }
+
+  stages(): Promise<Record<string, StageView>> {
+    return this.call({ method: "stages" }) as Promise<Record<string, StageView>>;
+  }
+
+  async transition(ticketId: string, to: string): Promise<void> {
+    await this.call({ method: "transition", ticketId, to });
+  }
+
+  async enter(ticket: Ticket, stage: string): Promise<void> {
+    await this.call({ method: "enter", ticket, stage });
   }
 
   stop(): void {

@@ -154,3 +154,28 @@ test("the page shows that a project's config is broken and runs its last good ve
   assert.match((await section.locator(".config-error").textContent()) ?? "", /^Config broken, running last good version: /);
   assert.deepEqual(await rowText(section.locator(".node").first()), ["#1", "Keep going", "in-progress"]);
 });
+
+test("a stage button moves the selected ticket and the tree shows its new stage without a reload", async () => {
+  const path = await stand.makeProject("phi", []);
+  await writeFile(
+    join(path, ".workbay", "workflow.ts"),
+    `import { defineWorkflow, memory } from "workbay";
+export default defineWorkflow({
+  source: memory([{ id: "1", title: "One", labels: ["stage:ready-for-agent"] }]),
+  stateOf: (ticket) => ticket.labels[0].slice(6),
+  transition: ({ ticket, source, to }) => source.setLabels(ticket.id, ["stage:" + to]),
+  stages: { "ready-for-agent": { actions: { start: { label: "Start", to: "in-progress" } } } },
+});
+`,
+  );
+  await stand.addProject(path);
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="phi"]');
+  await section.locator('.node[data-id="1"]').click();
+
+  await section.locator('.actbar button[data-action="start"]').click();
+
+  await section.locator('.node[data-id="1"] .stage', { hasText: "in-progress" }).waitFor({ timeout: 3000 });
+  await page.close();
+});
