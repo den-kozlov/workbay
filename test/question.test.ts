@@ -12,7 +12,7 @@ import { startDaemon, type Daemon } from "../src/daemon.ts";
 import type { InboxItem, InboxSection } from "../src/inbox.ts";
 import type { HistoryEntry } from "../src/runs.ts";
 import type { Ticket } from "../src/source.ts";
-import { makeHome } from "./stand.ts";
+import { makeHome, runTo, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const git = (cwd: string, ...args: string[]) => exec("git", args, { cwd });
@@ -81,14 +81,7 @@ async function questionItem(): Promise<InboxItem | undefined> {
 }
 
 async function run(): Promise<void> {
-  const response = await fetch(`${daemon.url}/api/projects/sigma/runs`, { method: "POST", body: JSON.stringify({ ticket: "3" }) });
-  assert.equal(response.status, 202);
-  for (let tries = 0; tries < 250; tries++) {
-    const runs = (await (await fetch(`${daemon.url}/api/runs`)).json()) as unknown[];
-    if (runs.length === 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail("the run did not end");
+  await runTo(daemon.url, "sigma", "3");
 }
 
 async function view(): Promise<Ticket> {

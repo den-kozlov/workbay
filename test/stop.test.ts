@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon, type ExecutorView } from "../src/daemon.ts";
 import { preflight } from "../src/preflight.ts";
-import { makeHome, makeProject } from "./stand.ts";
+import { makeHome, makeProject, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const git = (cwd: string, ...args: string[]) => exec("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd });
@@ -65,13 +65,6 @@ class ScriptedRunner implements AgentRunner {
 const daemons: Daemon[] = [];
 after(() => Promise.all(daemons.map((daemon) => daemon.close())));
 
-async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
-  for (let tries = 0; tries < 500; tries++) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail(`timed out waiting for ${what}`);
-}
 
 async function repoWith(ids: string[]): Promise<string> {
   const repo = await makeProject("omega", []);
@@ -112,7 +105,7 @@ test("the executor waits for the operator: it starts on start, not on its own", 
   assert.equal((await executor()).status, "stopped");
   assert.equal((await start()).status, 202);
   assert.equal((await start()).status, 409, "a second start is refused");
-  await until(() => runner.implemented.length === 1, "the implementer");
+  await until(() => runner.implemented.length === 1);
   assert.equal((await executor()).status, "running");
   runner.release.resolve();
 });
@@ -121,7 +114,7 @@ test("two starts at once: one 202, one 409, and the planner runs once", async ()
   const { runner, start } = await stand(["1"]);
   const statuses = (await Promise.all([start(), start()])).map(({ status }) => status).sort();
   assert.deepEqual(statuses, [202, 409]);
-  await until(() => runner.implemented.length === 1, "the implementer");
+  await until(() => runner.implemented.length === 1);
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(runner.plans, 1);
   runner.release.resolve();
@@ -130,11 +123,11 @@ test("two starts at once: one 202, one 409, and the planner runs once", async ()
 test("soft stop: no new agent starts, the running ones finish, the merge runs, the executor stops", async () => {
   const { repo, runner, start, stop, executor } = await stand(["1", "2", "3"]);
   await start();
-  await until(() => runner.implemented.length === 2, "two implementers");
+  await until(() => runner.implemented.length === 2);
   assert.equal((await stop("soft")).status, 202);
   assert.equal((await executor()).status, "stopping");
   runner.release.resolve();
-  await until(async () => (await executor()).status === "stopped", "the executor stopped");
+  await until(async () => (await executor()).status === "stopped");
 
   assert.deepEqual(runner.implemented.map(({ ticket }) => ticket).sort(), ["1", "2"], "ticket 3 never started");
   assert.deepEqual(runner.merges.map((branches) => branches.sort()), [["workbay/ticket-1", "workbay/ticket-2"]]);
@@ -147,9 +140,9 @@ test("soft stop: no new agent starts, the running ones finish, the merge runs, t
 test("hard stop cuts the agents and merges nothing; the next start goes on on the branches and skips what is merged", async () => {
   const { home, repo, runner, start, stop, executor } = await stand(["1", "2"]);
   await start();
-  await until(() => runner.implemented.length === 2, "two implementers");
+  await until(() => runner.implemented.length === 2);
   assert.equal((await stop("hard")).status, 202);
-  await until(async () => (await executor()).status === "stopped", "the executor stopped");
+  await until(async () => (await executor()).status === "stopped");
 
   assert.deepEqual(runner.merges, [], "no merge after a hard stop");
   for (const ticket of ["1", "2"]) {
@@ -163,7 +156,7 @@ test("hard stop cuts the agents and merges nothing; the next start goes on on th
   runner.release.resolve();
   assert.equal((await start()).status, 202);
   const mainMerges = async () => (await git(repo, "log", "--merges", "--format=%s", "main")).stdout.split("\n").filter((line) => line !== "");
-  await until(async () => (await mainMerges()).length === 2, "the merge of the second start");
+  await until(async () => (await mainMerges()).length === 2);
 
   const resumed = runner.implemented.slice(2);
   assert.deepEqual(resumed.map(({ ticket }) => ticket).sort(), ["1", "2"]);

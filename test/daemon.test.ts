@@ -119,9 +119,7 @@ setTimeout(() => process.exit(3), 100);
   );
   await stand.addProject(path);
 
-  await sleep(300);
-
-  const epsilon = ((await stand.projects()) as { name: string; error?: string }[]).find((p) => p.name === "epsilon");
+  const epsilon = await until(viewOf("epsilon"), (view) => view?.error !== undefined);
   assert.match(epsilon?.error ?? "", /workflow worker exited with code 3/);
 });
 
@@ -131,11 +129,11 @@ function stagesOf(tickets: TicketView[] | undefined) {
   return tickets?.map(({ id, title, stage }) => ({ id, title, stage }));
 }
 
-async function until<T>(read: () => Promise<T>, done: (value: T) => boolean, ms = 5000): Promise<T> {
-  const deadline = Date.now() + ms;
+/** Reads until `done` holds; the test runner's timeout is the only limit. */
+async function until<T>(read: () => Promise<T>, done: (value: T) => boolean): Promise<T> {
   for (;;) {
     const value = await read();
-    if (done(value) || Date.now() > deadline) return value;
+    if (done(value)) return value;
     await sleep(50);
   }
 }

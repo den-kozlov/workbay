@@ -3,6 +3,8 @@
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { WebSocket } from "ws";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
 import { FakeAdapter } from "./fake-pty.ts";
 import type { TicketInput } from "../src/sources/memory.ts";
@@ -62,4 +64,32 @@ export async function startStand(pollMs = 50): Promise<Stand> {
       }),
     projects: async () => (await fetch(`${daemon.url}/api/projects`)).json(),
   };
+}
+
+/** Polls until `check` holds. No budget of its own: the test runner's timeout is the only limit. */
+export async function until(check: () => boolean | Promise<boolean>): Promise<void> {
+  while (!(await check())) await sleep(20);
+}
+
+/** Starts a run of `ticket` and resolves with its id on that run's `run-end` event. */
+export async function runTo(url: string, project: string, ticket: string): Promise<string> {
+  const socket = new WebSocket(`${url.replace("http", "ws")}/api/events`);
+  try {
+    const ended = new Set<string>();
+    let wake = () => {};
+    socket.on("message", (data) => {
+      const message = JSON.parse(String(data));
+      if (message.type !== "run-event" || message.event.type !== "run-end") return;
+      ended.add(message.event.run);
+      wake();
+    });
+    await new Promise((resolve) => socket.on("open", resolve));
+    const response = await fetch(`${url}/api/projects/${project}/runs`, { method: "POST", body: JSON.stringify({ ticket }) });
+    if (response.status !== 202) throw new Error(`the run of #${ticket} did not start: ${response.status} ${await response.text()}`);
+    const { id } = (await response.json()) as { id: string };
+    while (!ended.has(id)) await new Promise<void>((resolve) => (wake = resolve));
+    return id;
+  } finally {
+    socket.close();
+  }
 }

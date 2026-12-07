@@ -8,7 +8,7 @@ import { WebSocket } from "ws";
 import { startDaemon, type Daemon, type TicketView } from "../src/daemon.ts";
 import { launchSettings, projectSettings, type SessionView } from "../src/sessions.ts";
 import { FakeAdapter } from "./fake-pty.ts";
-import { makeHome, makeProject, ticket } from "./stand.ts";
+import { makeHome, makeProject, ticket, until } from "./stand.ts";
 
 const workflowSource = `import { readFileSync } from "node:fs";
 import { defineWorkflow, memory } from "workbay";
@@ -32,7 +32,8 @@ before(async () => {
   const home = await makeHome();
   repo = await makeProject("sigma", [ticket("1", "Triage me"), ticket("2", "Other"), ticket("3", "Hooked"), ticket("4", "Quiet"), ticket("5", "Malformed")]);
   await writeFile(join(repo, ".workbay", "workflow.ts"), workflowSource);
-  daemon = await startDaemon({ home, pollMs: 50, adapter });
+  // No quiet timer: under load a test outlasts it and an earlier session turns waiting.
+  daemon = await startDaemon({ home, pollMs: 50, adapter, quietMs: 3_600_000 });
   await fetch(`${daemon.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: repo }) });
 });
 after(() => daemon.close());
@@ -90,11 +91,11 @@ test("a pty action starts the agent in a daemon PTY, records the session and all
   second.socket.close();
 
   let view: TicketView | undefined;
-  for (let tries = 0; tries < 100 && view?.substate === undefined; tries++) {
+  await until(async () => {
     const projects = (await (await fetch(`${daemon.url}/api/projects`)).json()) as { tickets: TicketView[] }[];
     view = projects[0]?.tickets.find((candidate) => candidate.id === "1");
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
+    return view?.substate !== undefined;
+  });
   assert.equal(view?.substate, "▶ session");
 
   assert.equal(await readFile(join(repo, ".workbay", "state", ".gitignore"), "utf8"), "*\n");
@@ -240,8 +241,7 @@ test("Stop puts the session first in Now as waiting; UserPromptSubmit clears it;
   const tab = new WebSocket(`${daemon.url.replace("http", "ws")}/api/sessions/${session.id}/pty`);
   await new Promise((resolve) => tab.on("open", resolve));
   tab.send(JSON.stringify({ type: "input", data: "retry" }));
-  for (let tries = 0; tries < 100 && !pty.written.includes("retry"); tries++) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.ok(pty.written.includes("retry"));
+  await until(() => pty.written.includes("retry"));
   tab.close();
 
   await hook(session.id, "UserPromptSubmit");
@@ -260,14 +260,12 @@ test("without hooks, a quiet PTY counts as waiting until the operator types", as
     await fetch(`${quiet.url}/api/projects`, { method: "POST", body: JSON.stringify({ path: project }) });
     const session = (await (await fetch(`${quiet.url}/api/projects/quiet/tickets/1/actions/triage`, { method: "POST" })).json()) as SessionView;
     const view = async () => ((await (await fetch(`${quiet.url}/api/now`)).json()) as SessionView[])[0];
-    for (let tries = 0; tries < 100 && (await view())?.waiting !== true; tries++) await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal((await view())?.waiting, true);
+    await until(async () => (await view())?.waiting === true);
 
     const tab = new WebSocket(`${quiet.url.replace("http", "ws")}/api/sessions/${session.id}/pty`);
     await new Promise((resolve) => tab.on("open", resolve));
     tab.send(JSON.stringify({ type: "input", data: "go" }));
-    for (let tries = 0; tries < 100 && (await view())?.waiting !== false; tries++) await new Promise((resolve) => setTimeout(resolve, 5));
-    assert.equal((await view())?.waiting, false);
+    await until(async () => (await view())?.waiting === false);
     tab.close();
   } finally {
     await quiet.close();

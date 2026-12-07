@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import type { AgentOutcome, AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon, type TicketView } from "../src/daemon.ts";
 import type { InboxItem, InboxSection } from "../src/inbox.ts";
-import { makeHome } from "./stand.ts";
+import { makeHome, runTo, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const git = (cwd: string, ...args: string[]) => exec("git", args, { cwd });
@@ -62,13 +62,7 @@ before(async () => {
 after(() => daemon.close());
 
 async function run(): Promise<void> {
-  const response = await fetch(`${daemon.url}/api/projects/tau/runs`, { method: "POST", body: JSON.stringify({ ticket: "1" }) });
-  assert.equal(response.status, 202);
-  for (let tries = 0; tries < 250; tries++) {
-    if (((await (await fetch(`${daemon.url}/api/runs`)).json()) as unknown[]).length === 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail("the run did not end");
+  await runTo(daemon.url, "tau", "1");
 }
 
 async function restart(): Promise<void> {
@@ -91,8 +85,7 @@ async function treeFlags(): Promise<string[] | undefined> {
 
 /** The tree catches up with a run on the poll after it ends. */
 async function treeFlagsBecome(expected: string[] | undefined): Promise<void> {
-  for (let tries = 0; tries < 100 && JSON.stringify(await treeFlags()) !== JSON.stringify(expected); tries++) await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(await treeFlags(), expected);
+  await until(async () => JSON.stringify(await treeFlags()) === JSON.stringify(expected));
 }
 
 test("the implementer brief says when to stop and ask, with the workflow's size threshold", async () => {

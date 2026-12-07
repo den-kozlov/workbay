@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, verdictOf, type Daemon } from "../src/daemon.ts";
 import type { Ticket } from "../src/source.ts";
-import { makeHome, makeProject } from "./stand.ts";
+import { makeHome, makeProject, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const git = (cwd: string, ...args: string[]) => exec("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd });
@@ -71,13 +71,6 @@ class ScriptedRunner implements AgentRunner {
 const daemons: Daemon[] = [];
 after(() => Promise.all(daemons.map((daemon) => daemon.close())));
 
-async function until(check: () => Promise<boolean>, what: string): Promise<void> {
-  for (let tries = 0; tries < 1000; tries++) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail(`timed out waiting for ${what}`);
-}
 
 test("implement → review → merge → close: the orchestrator closes merged tickets, a blocked branch stays", async () => {
   const home = await makeHome();
@@ -96,7 +89,7 @@ test("implement → review → merge → close: the orchestrator closes merged t
   const branch = async (id: string) => (await git(repo, "branch", "--list", `workbay/ticket-${id}`)).stdout.trim();
   const worktree = join(home, "worktrees", "omega");
 
-  await until(async () => (await view("1")).state === "closed" && (await view("4")).state === "closed", "tickets 1 and 4 closed");
+  await until(async () => (await view("1")).state === "closed" && (await view("4")).state === "closed");
 
   assert.equal(runner.merges.length, 1);
   assert.deepEqual(runner.merges[0]!.branches.sort(), ["workbay/ticket-1", "workbay/ticket-2"]);

@@ -10,7 +10,7 @@ import type { InboxSection } from "../src/inbox.ts";
 import type { RunView } from "../src/runs.ts";
 import type { TicketInput } from "../src/sources/memory.ts";
 import { FakeAdapter } from "./fake-pty.ts";
-import { makeHome, makeProject, setTickets, ticket } from "./stand.ts";
+import { makeHome, makeProject, setTickets, ticket, until } from "./stand.ts";
 
 const exec = promisify(execFile);
 const git = (cwd: string, ...args: string[]) => exec("git", args, { cwd });
@@ -72,13 +72,6 @@ before(async () => {
 });
 after(() => daemon.close());
 
-async function until(check: () => Promise<boolean>, what: string): Promise<void> {
-  for (let tries = 0; tries < 250; tries++) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  assert.fail(`timed out waiting for ${what}`);
-}
 
 async function calls(): Promise<{ key: string; ticket: string; type: string }[]> {
   const text = await readFile(join(repo, ".workbay", "calls.log"), "utf8").catch(() => "");
@@ -97,15 +90,15 @@ async function runEnded(id: string): Promise<RunView> {
     const runs = (await (await fetch(`${daemon.url}/api/runs`)).json()) as RunView[];
     ended = runs.find((candidate) => candidate.id === run.id && candidate.status !== "running");
     return ended !== undefined;
-  }, `the end of the run of #${id}`);
+  });
   return ended!;
 }
 
 test("a stage's inbox reason is a rule item; when the ticket changes and inbox gives none, the item goes", async () => {
-  await until(async () => (await items()).some((item) => item.startsWith("rule #3")), "the rule item");
+  await until(async () => (await items()).some((item) => item.startsWith("rule #3")));
   assert.ok((await items()).includes("rule #3: needs a look"));
   await setTickets(repo, tickets.map((input) => (input.id === "3" ? { ...input, labels: [] } : input)));
-  await until(async () => !(await items()).some((item) => item.startsWith("rule #3")), "the rule item to go");
+  await until(async () => !(await items()).some((item) => item.startsWith("rule #3")));
 });
 
 test("an inbox that throws for one ticket leaves the other tickets' items in place", async () => {
@@ -117,7 +110,7 @@ test("an inbox that throws for one ticket leaves the other tickets' items in pla
 test("the stage's on handler is called once with the ticket and the event when a run ends", async () => {
   const run = await runEnded("1");
   assert.equal(run.status, "failed");
-  await until(async () => (await calls()).length > 0, "the run-end handler");
+  await until(async () => (await calls()).length > 0);
   assert.deepEqual(await calls(), [{ key: "run-end", ticket: "1", type: "run-end" }]);
 });
 
@@ -130,6 +123,6 @@ test("a session hook calls the stage's on handler of that hook once", async () =
   const session = (await (await fetch(`${daemon.url}/api/projects/lambda/tickets/2/actions/chat`, { method: "POST" })).json()) as { id: string };
   const response = await fetch(`${daemon.url}/api/hooks`, { method: "POST", body: JSON.stringify({ session_id: session.id, hook_event_name: "Stop" }) });
   assert.equal(response.status, 200);
-  await until(async () => (await calls()).some((call) => call.key === "Stop"), "the Stop handler");
+  await until(async () => (await calls()).some((call) => call.key === "Stop"));
   assert.deepEqual((await calls()).filter((call) => call.key === "Stop"), [{ key: "Stop", ticket: "2", type: "Stop" }]);
 });
