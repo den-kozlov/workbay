@@ -1,4 +1,4 @@
-import { watch, type FSWatcher } from "node:fs";
+import { existsSync, watch, type FSWatcher } from "node:fs";
 import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -14,9 +14,9 @@ import type { Comment, Ticket, TicketSummary } from "./source.ts";
 import { roleFor, type Role, type RoleConfig, type RunConfig, type StageView } from "./workflow.ts";
 import type { LifecycleEvent, LifecycleInfo } from "./plugin.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
-import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
+import { RunStore, type HistoryEntry, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { branchOf, worktreeProvider, type SandboxProvider } from "./sandbox.ts";
-import { claudeAgentAdapter, hookEvents, launchSettings, MalformedSettings, projectSettings, titleOf, type AgentAdapter, type ClaudeSettings, type HookEvent, type Pty, type SessionView } from "./sessions.ts";
+import { claudeAgentAdapter, hookEvents, launchSettings, MalformedSettings, projectSettings, titleOf, type AgentAdapter, type ClaudeSettings, type HookEvent, type Pty, type PtySpawn, type SessionView } from "./sessions.ts";
 import { serveMcp } from "./mcp.ts";
 import { baseIdleMs, runExecutor, type ReadyTicket } from "./executor.ts";
 import { claudeUsage, limitedRunner, limitStops, resetMarginMs, type LimitSource, type LimitWindows } from "./limits.ts";
@@ -66,6 +66,8 @@ export interface SessionContext {
   blockedBy: TicketLink[];
   blocking: TicketLink[];
   actions: StageView["actions"];
+  /** The ticket's sessions and runs, newest first. */
+  history: HistoryEntry[];
 }
 
 export interface DaemonInfo {
@@ -135,7 +137,7 @@ interface ProjectState {
   stages: Record<string, StageView>;
   /** The poll in flight: a poll that comes while one runs waits for it instead of reading the tracker again. */
   polling?: Promise<void>;
-  /** Opened on the project's first run or session. */
+  /** Opened on the project's first run or session, or when it opens with sessions to restore. */
   store?: RunStore;
   /** Tickets whose run ended with a signal: the executor does not take them again. */
   settled: Set<string>;
@@ -169,10 +171,13 @@ function optionalString(body: Record<string, unknown>, name: string): string | u
   return body[name] === undefined ? undefined : stringField(body, name);
 }
 
-/** A live session: its PTY, every byte it wrote (so a reopened tab shows the same screen) and its open tabs. */
+/** A session: its PTY while it runs, every byte it wrote (so a reopened tab shows the same screen) and its open tabs. */
 interface Session {
   view: SessionView;
-  pty: Pty;
+  /** None for a session restored from SQLite until it is resumed. */
+  pty?: Pty;
+  cwd: string;
+  log: string;
   output: string;
   tabs: Set<WebSocket>;
   store: RunStore;
@@ -406,6 +411,7 @@ export async function startDaemon(options: {
       blockedBy: view.blockedBy.map(linkOf),
       blocking: view.blocking.map(linkOf),
       actions: state.stages[view.stage]?.actions ?? [],
+      history: storeOf(state).history(view.id),
     };
   }
 
@@ -436,7 +442,7 @@ export async function startDaemon(options: {
       status: "running",
       startedAt: new Date().toISOString(),
     };
-    const store = (state.store ??= new RunStore(state.project.path));
+    const store = storeOf(state);
     store.start(view);
     const publish = (event: RunEvent) => {
       store.record(event);
@@ -483,18 +489,46 @@ export async function startDaemon(options: {
     const logDir = join(state.project.path, ".workbay", "state", "sessions");
     await mkdir(logDir, { recursive: true });
     const log = join(logDir, `${id}.log`);
-    const store = (state.store ??= new RunStore(state.project.path));
-    store.startSession({ ...view, log });
-    const pty = adapter.spawn({
-      cwd,
-      sessionId: id,
+    const store = storeOf(state);
+    store.startSession({ ...view, log, cwd });
+    const session: Session = { view, cwd, log, output: "", tabs: new Set(), store, hooked: false };
+    sessions.set(id, session);
+    launch(state, session, {
       settings,
       ...(action.model === undefined ? {} : { model: action.model }),
       ...withPrompt(action.prompt ?? action.command, ticket),
-      env: { WORKBAY_HOME: home, WORKBAY_PROJECT: project, WORKBAY_TICKET: ticket },
     });
-    const session: Session = { view, pty, output: "", tabs: new Set(), store, hooked: false };
-    sessions.set(id, session);
+    return view;
+  }
+
+  /** A closed session runs again: `claude --resume` in its cwd, under the same id, so its hooks still find it. */
+  async function resumeSession(session: Session): Promise<SessionView> {
+    const { view } = session;
+    if (view.status === "running") throw new HttpError(409, `session ${view.id} is still running`);
+    const running = activeSession(view.project, view.ticket);
+    if (running !== undefined) throw new HttpError(409, `ticket ${view.ticket} already has an active session: ${running.view.url}`);
+    const state = projectNamed(view.project);
+    const settings = await sessionSettings(session.cwd);
+    view.status = "running";
+    view.waiting = false;
+    delete view.error;
+    view.title = titleOf(view);
+    session.hooked = false;
+    session.store.reopen(view.id);
+    launch(state, session, { settings, resume: true });
+    sendStatus(session);
+    return view;
+  }
+
+  function launch(state: ProjectState, session: Session, spawn: Pick<PtySpawn, "settings" | "resume" | "prompt" | "model">): void {
+    const { view, store, log } = session;
+    const pty = adapter.spawn({
+      ...spawn,
+      cwd: session.cwd,
+      sessionId: view.id,
+      env: { WORKBAY_HOME: home, WORKBAY_PROJECT: view.project, WORKBAY_TICKET: view.ticket },
+    });
+    session.pty = pty;
     // Writes are chained so the log keeps the PTY's order.
     let logged = Promise.resolve();
     pty.onData((data) => {
@@ -508,16 +542,45 @@ export async function startDaemon(options: {
     });
     pty.onExit((code) => {
       clearTimeout(session.quiet);
+      session.pty = undefined;
       view.waiting = false;
       if (view.status === "running") view.status = code === 0 ? "exited" : "failed";
       view.title = titleOf(view);
       // On close the daemon records the end itself, before its stores close.
-      if (!closed) store.update(id, { status: view.status, ended_at: new Date().toISOString() });
+      if (!closed) store.update(view.id, { status: view.status, ended_at: new Date().toISOString() });
       sendStatus(session);
       void refresh(state);
     });
     void refresh(state);
-    return view;
+  }
+
+  function storeOf(state: ProjectState): RunStore {
+    return (state.store ??= new RunStore(state.project.path));
+  }
+
+  /** The sessions of the project's SQLite; the ones the last daemon left running died with it. */
+  async function restoreSessions(state: ProjectState): Promise<void> {
+    if (!existsSync(join(state.project.path, ".workbay", "state", "workbay.db"))) return;
+    const store = storeOf(state);
+    store.closeOrphans(new Date().toISOString());
+    for (const row of store.sessions()) {
+      if (sessions.has(row.id)) continue;
+      const view: SessionView = {
+        id: row.id,
+        project: row.project,
+        ticket: row.ticket,
+        action: row.action,
+        status: row.status,
+        waiting: false,
+        startedAt: row.startedAt,
+        url: `/sessions/${row.id}`,
+        title: "",
+        ...(row.error === null ? {} : { error: row.error }),
+      };
+      view.title = titleOf(view);
+      const output = await readFile(row.log, "utf8").catch(() => "");
+      sessions.set(row.id, { view, cwd: row.cwd ?? state.project.path, log: row.log, output, tabs: new Set(), store, hooked: false });
+    }
   }
 
   async function sessionSettings(cwd: string): Promise<ClaudeSettings> {
@@ -692,9 +755,9 @@ export async function startDaemon(options: {
       if (message.type === "input" && typeof message.data === "string") {
         // Without hooks, typing is the only sign the operator answered.
         if (!session.hooked) setWaiting(session, false);
-        session.pty.write(message.data);
+        session.pty?.write(message.data);
       }
-      if (message.type === "resize" && typeof message.cols === "number" && typeof message.rows === "number") session.pty.resize(message.cols, message.rows);
+      if (message.type === "resize" && typeof message.cols === "number" && typeof message.rows === "number") session.pty?.resize(message.cols, message.rows);
     });
   }
 
@@ -880,6 +943,7 @@ export async function startDaemon(options: {
       settled: new Set(),
     };
     projects.set(project.path, state);
+    await restoreSessions(state);
     watchWorkflow(state);
     // A worker that fails to load leaves no stages; the poll reports its error.
     state.stages = await state.worker.stages().catch(() => ({}));
@@ -974,6 +1038,12 @@ export async function startDaemon(options: {
       const session = sessions.get(name);
       if (session === undefined) return json(404, { error: `no session ${name}` });
       json(200, await sessionContext(session));
+    } else if (request.method === "POST" && api === "api" && collection === "sessions" && name !== undefined && kind === "resume" && rest.length === 0) {
+      const session = sessions.get(name);
+      if (session === undefined) return json(404, { error: `no session ${name}` });
+      json(201, await resumeSession(session));
+    } else if (request.method === "GET" && api === "api" && collection === "projects" && name !== undefined && kind === "tickets" && rest.length === 2 && rest[1] === "history") {
+      json(200, storeOf(projectNamed(name)).history(rest[0]!));
     } else if (request.method === "GET" && api === "sessions" && collection !== undefined && name === undefined) {
       const session = sessions.get(collection);
       if (session === undefined) return json(404, { error: `no session ${collection}` });
@@ -1036,7 +1106,7 @@ export async function startDaemon(options: {
       for (const { view, pty, store, quiet } of sessions.values()) {
         clearTimeout(quiet);
         if (view.status !== "running") continue;
-        pty.kill();
+        pty?.kill();
         store.update(view.id, { status: "failed", ended_at: new Date().toISOString(), error: "the daemon stopped" });
       }
       for (const state of projects.values()) {
