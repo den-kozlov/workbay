@@ -1,18 +1,19 @@
 import { watch, type FSWatcher } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { WebSocketServer } from "ws";
+import { WebSocketServer, type WebSocket } from "ws";
 import { claudeAgentRunner, type AgentRunner, type Signal } from "./agent-runner.ts";
-import { page } from "./page.ts";
+import { isXtermAsset, page, sessionPage, xtermAsset } from "./page.ts";
 import { ProjectWorker } from "./project-worker.ts";
 import type { TicketSummary } from "./source.ts";
 import type { StageView } from "./workflow.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 import { RunStore, type RunEvent, type RunStatus, type RunView } from "./runs.ts";
 import { worktreeProvider, type SandboxProvider } from "./sandbox.ts";
+import { claudeAgentAdapter, titleOf, type AgentAdapter, type Pty, type SessionView } from "./sessions.ts";
 
 /** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
 export interface TicketView {
@@ -29,7 +30,7 @@ export interface TicketView {
   /** The ticket this one was split off from, read from a "Follow-up of #N" line in its body. */
   followUpOf?: string;
   updatedAt: string;
-  /** The daemon's sub-state (session, run, waiting, failed, question); only `⚙ run` exists yet. */
+  /** The daemon's sub-state (session, run, waiting, failed, question); `▶ session` and `⚙ run` exist yet. */
   substate?: string;
 }
 
@@ -109,7 +110,7 @@ interface ProjectState {
   stages: Record<string, StageView>;
   /** The poll in flight: a poll that comes while one runs waits for it instead of reading the tracker again. */
   polling?: Promise<void>;
-  /** Opened on the project's first run. */
+  /** Opened on the project's first run or session. */
   store?: RunStore;
 }
 
@@ -140,6 +141,30 @@ function optionalString(body: Record<string, unknown>, name: string): string | u
   return body[name] === undefined ? undefined : stringField(body, name);
 }
 
+/** A live session: its PTY, every byte it wrote (so a reopened tab shows the same screen) and its open tabs. */
+interface Session {
+  view: SessionView;
+  pty: Pty;
+  output: string;
+  tabs: Set<WebSocket>;
+  store: RunStore;
+}
+
+const sessionSocketPath = /^\/api\/sessions\/([^/]+)\/pty$/;
+
+type TabMessage = { type?: unknown; data?: unknown; cols?: unknown; rows?: unknown };
+
+/** A message from a session's tab, or undefined when it is not a JSON object. */
+function tabMessage(text: string): TabMessage | undefined {
+  let message: unknown;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  return typeof message === "object" && message !== null ? (message as TabMessage) : undefined;
+}
+
 function statusOf(signal: Signal | undefined): RunStatus {
   if (signal === "COMPLETE") return "complete";
   if (signal === "NEEDS-HUMAN") return "needs-human";
@@ -153,8 +178,9 @@ export async function startDaemon(options: {
   reloadDebounceMs?: number;
   runner?: AgentRunner;
   sandbox?: SandboxProvider;
+  adapter?: AgentAdapter;
 }): Promise<Daemon> {
-  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100, runner = claudeAgentRunner } = options;
+  const { home, port = 0, pollMs = 5000, reloadDebounceMs = 100, runner = claudeAgentRunner, adapter = claudeAgentAdapter } = options;
   const sandbox = options.sandbox ?? worktreeProvider(join(home, "worktrees"));
   const running = await runningDaemon(home);
   if (running !== undefined) throw new DaemonAlreadyRunning(running);
@@ -163,11 +189,21 @@ export async function startDaemon(options: {
   /** The active runs by id; a ticket has at most one (D20). */
   const runs = new Map<string, RunView>();
   const runsDone = new Set<Promise<void>>();
+  /** Sessions by id, ended ones too: their tab still shows the last screen. A ticket has one running (D20). */
+  const sessions = new Map<string, Session>();
   let closed = false;
   const server = createServer((request, response) => {
     route(request, response).catch((error: unknown) => sendJson(response, 500, { error: String(error) }));
   });
-  const sockets = new WebSocketServer({ server, path: "/api/events" });
+  const sockets = new WebSocketServer({ noServer: true });
+  const terminals = new WebSocketServer({ noServer: true });
+  server.on("upgrade", (request, socket, head) => {
+    if (request.url === "/api/events") return sockets.handleUpgrade(request, socket, head, (client) => sockets.emit("connection", client));
+    // Session ids are UUIDs, so the path needs no decoding, which would throw on a malformed escape.
+    const session = sessions.get(sessionSocketPath.exec(request.url ?? "")?.[1] ?? "");
+    if (session === undefined) return socket.destroy();
+    terminals.handleUpgrade(request, socket, head, (tab) => attachTab(session, tab));
+  });
 
   function broadcast(event: object): void {
     const message = JSON.stringify(event);
@@ -237,8 +273,14 @@ export async function startDaemon(options: {
     return [...runs.values()].some((run) => run.project === project && run.ticket === ticket);
   }
 
+  function activeSession(project: string, ticket: string): Session | undefined {
+    return [...sessions.values()].find(({ view }) => view.project === project && view.ticket === ticket && view.status === "running");
+  }
+
   function withSubstate(state: ProjectState, view: TicketView): TicketView {
-    return hasActiveRun(state.project.name, view.id) ? { ...view, substate: "⚙ run" } : view;
+    if (hasActiveRun(state.project.name, view.id)) return { ...view, substate: "⚙ run" };
+    if (activeSession(state.project.name, view.id) !== undefined) return { ...view, substate: "▶ session" };
+    return view;
   }
 
   function projectNamed(name: string): ProjectState {
@@ -274,6 +316,71 @@ export async function startDaemon(options: {
     runsDone.add(done);
     void refresh(state);
     return view;
+  }
+
+  async function startSession(state: ProjectState, ticket: string, action: StageView["actions"][number]): Promise<SessionView> {
+    const project = state.project.name;
+    const running = activeSession(project, ticket);
+    if (running !== undefined) throw new HttpError(409, `ticket ${ticket} already has an active session: ${running.view.url}`);
+    const id = randomUUID();
+    const view: SessionView = {
+      id,
+      project,
+      ticket,
+      action: action.id,
+      status: "running",
+      startedAt: new Date().toISOString(),
+      url: `/sessions/${id}`,
+      title: "",
+    };
+    view.title = titleOf(view);
+    const logDir = join(state.project.path, ".workbay", "state", "sessions");
+    await mkdir(logDir, { recursive: true });
+    const log = join(logDir, `${id}.log`);
+    const store = (state.store ??= new RunStore(state.project.path));
+    store.startSession({ ...view, log });
+    const pty = adapter.spawn({
+      cwd: action.cwd === undefined ? state.project.path : join(state.project.path, action.cwd),
+      ...(action.model === undefined ? {} : { model: action.model }),
+      ...withPrompt(action.prompt ?? action.command, ticket),
+      env: { WORKBAY_HOME: home, WORKBAY_PROJECT: project, WORKBAY_TICKET: ticket },
+    });
+    const session: Session = { view, pty, output: "", tabs: new Set(), store };
+    sessions.set(id, session);
+    // Writes are chained so the log keeps the PTY's order.
+    let logged = Promise.resolve();
+    pty.onData((data) => {
+      session.output += data;
+      logged = logged.then(() => appendFile(log, data));
+      for (const tab of session.tabs) tab.send(JSON.stringify({ type: "data", data }));
+    });
+    pty.onExit((code) => {
+      view.status = code === 0 ? "exited" : "failed";
+      view.title = titleOf(view);
+      // On close the daemon records the end itself, before its stores close.
+      if (!closed) store.update(id, { status: view.status, ended_at: new Date().toISOString() });
+      for (const tab of session.tabs) tab.send(JSON.stringify({ type: "status", status: view.status, title: view.title }));
+      void refresh(state);
+    });
+    void refresh(state);
+    return view;
+  }
+
+  function withPrompt(template: string | undefined, ticket: string): { prompt?: string } {
+    return template === undefined ? {} : { prompt: template.replaceAll("{{TICKET}}", ticket) };
+  }
+
+  /** A browser tab on the session: it gets the screen so far, then the live output; closing it leaves the PTY running. */
+  function attachTab(session: Session, tab: WebSocket): void {
+    tab.send(JSON.stringify({ type: "data", data: session.output }));
+    session.tabs.add(tab);
+    tab.on("close", () => session.tabs.delete(tab));
+    tab.on("message", (data) => {
+      const message = tabMessage(String(data));
+      if (message === undefined || session.view.status !== "running") return;
+      if (message.type === "input" && typeof message.data === "string") session.pty.write(message.data);
+      if (message.type === "resize" && typeof message.cols === "number" && typeof message.rows === "number") session.pty.resize(message.cols, message.rows);
+    });
   }
 
   /** One implementer pass in the ticket's worktree, castle-keep's implement step. */
@@ -440,6 +547,16 @@ export async function startDaemon(options: {
       json(202, startRun(state, stringField(await readBody(request), "ticket")));
     } else if (request.method === "GET" && path === "/api/runs") {
       json(200, [...runs.values()]);
+    } else if (request.method === "GET" && path === "/api/sessions") {
+      json(200, [...sessions.values()].map((session) => session.view));
+    } else if (request.method === "GET" && api === "sessions" && collection !== undefined && name === undefined) {
+      const session = sessions.get(collection);
+      if (session === undefined) return json(404, { error: `no session ${collection}` });
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(sessionPage(session.view));
+    } else if (request.method === "GET" && api === "assets" && collection !== undefined && isXtermAsset(collection)) {
+      response.writeHead(200, { "content-type": collection.endsWith(".js") ? "text/javascript" : "text/css" });
+      response.end(await xtermAsset(collection));
     } else if (request.method === "GET" && request.url === "/") {
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(page);
@@ -461,7 +578,8 @@ export async function startDaemon(options: {
       if (stage === undefined) return json(404, { error: `no ticket ${ticketId} in ${name}` });
       const action = state.stages[stage]?.actions.find((candidate) => candidate.id === actionId);
       if (action === undefined) return json(404, { error: `no action ${actionId} in stage ${stage}` });
-      if (action.to === undefined) return json(501, { error: "actions that start a session are not built yet" });
+      if (action.kind === "pty") return json(201, await startSession(state, ticketId!, action));
+      if (action.to === undefined) return json(501, { error: "sdk sessions are not built yet" });
       await state.worker.transition(ticketId!, action.to);
       // A poll in flight read the tracker before the write; this one reads it after.
       await state.polling;
@@ -488,6 +606,11 @@ export async function startDaemon(options: {
       closed = true;
       clearInterval(timer);
       await Promise.all(runsDone);
+      for (const { view, pty, store } of sessions.values()) {
+        if (view.status !== "running") continue;
+        pty.kill();
+        store.update(view.id, { status: "failed", ended_at: new Date().toISOString(), error: "the daemon stopped" });
+      }
       for (const state of projects.values()) {
         state.watcher?.close();
         clearTimeout(state.reloadTimer);
@@ -496,6 +619,8 @@ export async function startDaemon(options: {
       }
       for (const client of sockets.clients) client.terminate();
       sockets.close();
+      for (const tab of terminals.clients) tab.terminate();
+      terminals.close();
       await new Promise((resolve) => server.close(resolve));
       await rm(infoFile(home), { force: true });
     },
