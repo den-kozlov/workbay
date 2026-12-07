@@ -9,14 +9,22 @@
   "scripts": {
     "sandcastle": "NODE_ENV=production castle-keep run",
     "sandcastle:update": "npm install -D castle-keep@latest && (git diff --quiet package.json package-lock.json || git commit -m 'chore(sandcastle): castle-keep latest' package.json package-lock.json)",
-    "test": "node --test"
+    "test": "node --import tsx --test test/*.test.ts"
   },
   "devDependencies": {
     "@ai-hero/sandcastle": "^0.12.0",
+    "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
     "castle-keep": "^0.1.2",
     "ink": "^8.0.0",
+    "jiti": "^2.7.0",
+    "playwright": "1.58",
     "react": "^19.3.1",
     "tsx": "^4.23.15",
+    "ws": "^8.23.1",
     "zod": "^4.6.7"
+  },
+  "bin": {
+    "workbay": "src/cli.ts"
   }
 }
