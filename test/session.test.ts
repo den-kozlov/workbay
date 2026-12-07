@@ -136,6 +136,7 @@ test("a pty action starts the agent in a daemon PTY, records the session and all
   }
   assert.equal(view?.substate, "▶ session");
 
+  assert.equal(await readFile(join(repo, ".workbay", "state", ".gitignore"), "utf8"), "*\n");
   const db = new DatabaseSync(join(repo, ".workbay", "state", "workbay.db"));
   const row = db.prepare("SELECT project, ticket, mode, role, status, started_at, log FROM runs WHERE id = ?").get(session.id) as Record<string, string>;
   assert.deepEqual({ ...row, started_at: typeof row.started_at }, {

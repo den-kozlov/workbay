@@ -1,5 +1,5 @@
 // AFK runs, HITL sessions and the runs' event journal (D20), kept in `.workbay/state/workbay.db` of the project.
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Signal } from "./agent-runner.ts";
@@ -33,6 +33,8 @@ export class RunStore {
   constructor(projectPath: string) {
     const dir = join(projectPath, ".workbay", "state");
     mkdirSync(dir, { recursive: true });
+    // The state is the daemon's, never the repo's: the directory ignores itself.
+    writeFileSync(join(dir, ".gitignore"), "*\n");
     this.db = new DatabaseSync(join(dir, "workbay.db"));
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS runs (
