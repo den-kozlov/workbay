@@ -9,10 +9,23 @@ import { ProjectWorker } from "./project-worker.ts";
 import type { TicketSummary } from "./source.ts";
 import { addProject, listProjects, type Project } from "./registry.ts";
 
+/** What the tree shows of one ticket: the stage from `stateOf` and the tracker's relations. */
 export interface TicketView {
   id: string;
   title: string;
   stage: string;
+  state: "open" | "closed";
+  labels: string[];
+  assignees: string[];
+  parent?: string;
+  children: string[];
+  blockedBy: string[];
+  blocking: string[];
+  /** The ticket this one was split off from, read from a "Follow-up of #N" line in its body. */
+  followUpOf?: string;
+  updatedAt: string;
+  /** The daemon's sub-state (session, run, waiting, failed, question); the daemon runs no sessions yet. */
+  substate?: string;
 }
 
 export interface ProjectView extends Project {
@@ -110,7 +123,22 @@ export async function startDaemon(options: {
     const cached = state.cache.get(summary.id);
     if (cached?.changeKey === summary.changeKey) return cached.view;
     const ticket = await worker.viewTicket(summary.id);
-    return { id: ticket.id, title: ticket.title, stage: await worker.stateOf(ticket) };
+    const { id, title, labels, assignees, parent, children, blockedBy, blocking, updatedAt } = ticket;
+    const followUpOf = /follow-up of #(\S+?)[.,;:)]?(?:\s|$)/i.exec(ticket.body)?.[1];
+    return {
+      id,
+      title,
+      stage: await worker.stateOf(ticket),
+      state: ticket.state,
+      labels,
+      assignees,
+      ...(parent === undefined ? {} : { parent }),
+      children,
+      blockedBy,
+      blocking,
+      ...(followUpOf === undefined ? {} : { followUpOf }),
+      updatedAt,
+    };
   }
 
   function refresh(state: ProjectState): Promise<void> {
@@ -127,11 +155,12 @@ export async function startDaemon(options: {
     const { worker } = state;
     let next: ProjectView;
     try {
-      const open = (await worker.listTickets()).filter((summary) => summary.state === "open");
-      const views = await Promise.all(open.map((summary) => ticketView(state, worker, summary)));
+      // Closed tickets too: the tree shows them on "Show closed" and needs them to tell a closed blocker from an open one.
+      const summaries = await worker.listTickets();
+      const views = await Promise.all(summaries.map((summary) => ticketView(state, worker, summary)));
       // A reload swapped the worker while this poll ran; the new worker's poll has the answer.
       if (state.worker !== worker) return;
-      state.cache = new Map(open.map((summary, at) => [summary.id, { changeKey: summary.changeKey, view: views[at]! }]));
+      state.cache = new Map(summaries.map((summary, at) => [summary.id, { changeKey: summary.changeKey, view: views[at]! }]));
       next = { ...state.project, tickets: views };
     } catch (error) {
       if (state.worker !== worker) return;

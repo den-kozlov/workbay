@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { chromium, type Browser } from "playwright";
+import { chromium, type Browser, type Locator } from "playwright";
 import { startStand, ticket, type Stand } from "./stand.ts";
 
 let stand: Stand;
@@ -16,6 +16,119 @@ after(async () => {
   await stand.daemon.close();
 });
 
+/** A row's id, title and stage. */
+async function rowText(row: Locator): Promise<string[]> {
+  return [await row.locator(".num").textContent(), await row.locator(".t").textContent(), await row.locator(".stage").textContent()].map(String);
+}
+
+async function ids(rows: Locator): Promise<string[]> {
+  return rows.evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.id ?? ""));
+}
+
+test("the tree nests sub-issues under their parent, PRD and map alike, and colors only the project", async () => {
+  await stand.addProject(
+    await stand.makeProject("omega", [
+      ticket("1", "Spec", ["prd"]),
+      { ...ticket("2", "Part one", ["stage:in-progress"]), parent: "1" },
+      { ...ticket("3", "Map", ["stage:wayfinder:map"]) },
+      { ...ticket("4", "Decision", ["stage:needs-triage", "wayfinder:grilling"]), parent: "3", assignees: ["me"], updatedAt: new Date().toISOString() },
+      { ...ticket("5", "Loose end"), body: "Follow-up of #2.", updatedAt: new Date(Date.now() - 3 * 3600_000).toISOString() },
+    ]),
+  );
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="omega"]');
+  await section.locator(".node").first().waitFor();
+
+  assert.deepEqual(await ids(section.locator(":scope > .branch > .node")), ["1", "3", "5"]);
+  assert.deepEqual(await ids(section.locator('.node[data-id="1"] ~ .kids > .branch > .node')), ["2"]);
+  assert.deepEqual(await ids(section.locator('.node[data-id="3"] ~ .kids > .branch > .node')), ["4"]);
+  assert.match(await section.locator("h2 .dot").evaluate((dot) => getComputedStyle(dot).backgroundColor), /^rgb\(/);
+
+  const decision = section.locator('.node[data-id="4"]');
+  assert.deepEqual(await decision.locator(".pill").allTextContents(), ["needs-triage", "wayfinder:grilling", "👤 me", "0m"]);
+  assert.deepEqual(await section.locator('.node[data-id="5"] .pill').allTextContents(), ["needs-triage", "follow-up of #2", "3h"]);
+
+  await section.locator('.node[data-id="1"] .tog').click();
+  assert.equal(await section.locator('.node[data-id="2"]').count(), 0);
+});
+
+test("blocks show as chips and a red edge; Hide blocked and Show closed filter the tree", async () => {
+  await stand.addProject(
+    await stand.makeProject("sigma", [
+      ticket("1", "Foundation"),
+      { ...ticket("2", "Walls"), blockedBy: ["1", "4"] },
+      ticket("3", "Free"),
+      { ...ticket("4", "Old"), state: "closed" },
+    ]),
+  );
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="sigma"]');
+  await section.locator(".node").first().waitFor();
+
+  assert.deepEqual(await ids(section.locator(".node")), ["1", "2", "3"]);
+  const walls = section.locator('.node[data-id="2"]');
+  assert.deepEqual(await walls.locator(".blocker").allTextContents(), ["⛔ #1"]);
+  assert.equal(await walls.locator(".edge").count(), 1);
+  assert.equal(await section.locator('.node[data-id="1"] .blocks').textContent(), "blocks #2");
+  assert.equal(await section.locator('.node[data-id="3"] .edge').count(), 0);
+
+  await page.locator("#hide-blocked").click();
+  assert.deepEqual(await ids(section.locator(".node")), ["1", "3"]);
+  await page.locator("#show-closed").click();
+  assert.deepEqual(await ids(section.locator(".node")), ["1", "3", "4"]);
+  await page.locator("#hide-blocked").click();
+  assert.deepEqual(await ids(section.locator(".node")), ["1", "2", "3", "4"]);
+});
+
+test("Focus: my sessions dims every ticket without a session", async () => {
+  await stand.addProject(await stand.makeProject("tau", [ticket("1", "Idle")]));
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="tau"]');
+  await section.locator(".node").first().waitFor();
+
+  await page.locator("#focus").click();
+
+  assert.deepEqual(await section.locator(".node").evaluateAll((nodes) => nodes.map((node) => node.classList.contains("dim"))), [true]);
+});
+
+test("the action bar shows only under the selected card, and hover moves no row", async () => {
+  await stand.addProject(
+    await stand.makeProject("upsilon", [ticket("1", "First", ["stage:ready-for-agent"]), ticket("2", "Second"), ticket("3", "Third")]),
+  );
+  const page = await browser.newPage();
+  await page.goto(stand.daemon.url);
+  const section = page.locator('section[data-project="upsilon"]');
+  await section.locator(".node").first().waitFor();
+  // Hover may scroll the page, so the boxes are taken relative to the document.
+  const boxes = () =>
+    section.locator(".node").evaluateAll((nodes) =>
+      nodes.map((node) => {
+        const { left, top, width, height } = node.getBoundingClientRect();
+        return [left + scrollX, top + scrollY, width, height];
+      }),
+    );
+  const at = await boxes();
+
+  for (const id of ["1", "2", "3"]) {
+    await section.locator(`.node[data-id="${id}"]`).hover();
+    assert.deepEqual(await boxes(), at);
+  }
+  assert.equal(await section.locator(".actbar").count(), 0);
+
+  await section.locator('.node[data-id="1"]').click();
+  assert.equal(await section.locator(".actbar").count(), 1);
+  assert.equal(await section.locator('.node[data-id="1"] + .actbar').count(), 1);
+  assert.equal(await section.locator(".actbar").evaluate((bar) => bar.getBoundingClientRect().height), 34);
+  const selected = await boxes();
+  for (const id of ["2", "3", "1"]) {
+    await section.locator(`.node[data-id="${id}"]`).hover();
+    assert.deepEqual(await boxes(), selected);
+  }
+});
+
 test("the page shows the project and its tickets with their stage", async () => {
   await stand.addProject(await stand.makeProject("delta", [ticket("7", "Ship it", ["stage:ready-for-human"])]));
   const page = await browser.newPage();
@@ -23,9 +136,9 @@ test("the page shows the project and its tickets with their stage", async () => 
   await page.goto(stand.daemon.url);
 
   const section = page.locator('section[data-project="delta"]');
-  await section.locator(".ticket").first().waitFor();
-  assert.equal(await section.locator("h2").textContent(), "delta");
-  assert.deepEqual(await section.locator(".ticket span").allTextContents(), ["#7", "Ship it", "ready-for-human"]);
+  await section.locator(".node").first().waitFor();
+  assert.equal(await section.locator("h2 .name").textContent(), "delta");
+  assert.deepEqual(await rowText(section.locator(".node").first()), ["#7", "Ship it", "ready-for-human"]);
 });
 
 test("the page shows that a project's config is broken and runs its last good version", async () => {
@@ -39,5 +152,5 @@ test("the page shows that a project's config is broken and runs its last good ve
   const section = page.locator('section[data-project="kappa"]');
   await section.locator(".config-error").waitFor();
   assert.match((await section.locator(".config-error").textContent()) ?? "", /^Config broken, running last good version: /);
-  assert.deepEqual(await section.locator(".ticket span").allTextContents(), ["#1", "Keep going", "in-progress"]);
+  assert.deepEqual(await rowText(section.locator(".node").first()), ["#1", "Keep going", "in-progress"]);
 });

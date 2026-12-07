@@ -1,56 +1,194 @@
+// The browser view of the daemon: the task tree of all projects, laid out after
+// the v1 prototype (docs/prototypes/task-tree.html, D22).
 export const page = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>Workbay</title>
 <style>
-  body { font: 14px system-ui, sans-serif; margin: 2rem; }
-  .ticket { display: flex; gap: .75rem; padding: .25rem 0; }
-  .id { color: #666; min-width: 3rem; }
-  .stage { font-size: 12px; padding: 0 .4rem; border-radius: 4px; background: #eee; }
-  .error { color: #b00; }
+:root{--bg:#f4f6f7;--panel:#fff;--ink:#17202a;--muted:#5f6b76;--line:#d9dfe3;--accent:#0f6e73;--accent-ink:#fff;--soft:#e3eff0;--ok:#2f8a4c;--warn:#b97a0b;--bad:#c23b3b;--info:#3a63b8;--wait:#8a4fb3;--font:system-ui,sans-serif;--mono:ui-monospace,monospace;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#121619;--panel:#1a2024;--ink:#e6eaed;--muted:#97a3ad;--line:#2b343a;--accent:#4fb3b8;--accent-ink:#0b1a1b;--soft:#1f3133;--ok:#5fc07c;--warn:#e0a63a;--bad:#e36a6a;--info:#7a9ee6;--wait:#b78ad9;color-scheme:dark}}
+body{background:var(--bg);color:var(--ink);font:14px/1.45 var(--font);margin:0;padding:10px 16px 24px}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:6px;padding:3px 9px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap}
+.toolbar .on{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.toolbar .legend{margin-left:auto;font:12px var(--mono);color:var(--muted)}
+.proj{margin-bottom:14px}
+.proj>h2{font-size:13px;margin:10px 0 6px;display:flex;gap:8px;align-items:center}
+.proj>h2 .count{color:var(--muted);font-weight:400}
+.dot{width:10px;height:10px;border-radius:3px;display:inline-block}
+.error{color:var(--bad)}
+.node{display:flex;align-items:flex-start;gap:8px;padding:5px 8px;border-radius:6px;cursor:pointer;position:relative}
+.node:hover{background:var(--soft)}
+.node.sel{background:var(--soft);outline:1px solid var(--accent);border-radius:6px 6px 0 0}
+.node.dim{opacity:.45}
+.node .tog{width:14px;color:var(--muted);flex:none;font-family:var(--mono)}
+.node .num{color:var(--muted);font:12px var(--mono);flex:none;width:36px}
+.node .title{flex:1;min-width:0}
+.node .title .t{display:block}
+.node .meta{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}
+.edge{position:absolute;left:-2px;top:0;bottom:0;width:3px;border-radius:2px;background:var(--bad);opacity:.6}
+.pill{font-size:11px;padding:0 7px;border-radius:999px;border:1px solid var(--line);line-height:18px;white-space:nowrap}
+.pill.stage{border-color:transparent;color:#fff;background:#55616b}
+.pill.s-needs-triage{background:var(--warn)}.pill.s-ready-for-agent{background:var(--accent)}.pill.s-in-progress{background:var(--info)}
+.pill.s-ready-for-human{background:var(--wait)}.pill.s-done{background:var(--ok)}.pill.s-wayfinder-map{background:#6b5b95}
+.pill.blocker{color:var(--bad);border-color:var(--bad)}
+.pill.blocks,.pill.age{color:var(--muted)}
+.pill.age{border-color:transparent}
+.pill.substate{background:var(--bg)}
+.actbar{height:34px;box-sizing:border-box;display:flex;gap:6px;align-items:center;padding:0 8px 0 58px;background:var(--soft);border:1px solid var(--accent);border-top:none;border-radius:0 0 6px 6px;margin:0 -1px 2px}
+.actbar button{padding:2px 9px;font-size:12px;background:var(--panel)}
+.actbar .none,.actbar .hint{font-size:12px;color:var(--muted)}
+.actbar .hint{margin-left:auto}
+.kids{margin-left:22px;border-left:1px dashed var(--line);padding-left:6px}
 </style>
 </head>
 <body>
-<h1>Workbay</h1>
+<div class="toolbar">
+  <button id="focus" title="Only tickets with an active session, and their parent chains">Focus: my sessions</button>
+  <button id="hide-blocked">Hide blocked</button>
+  <button id="show-closed">Show closed</button>
+  <span class="legend">● stage · ⛔ blocker · ▶ session · ⚙ run</span>
+</div>
 <main id="projects"><p>Loading…</p></main>
 <script>
 const root = document.getElementById("projects");
+const filters = { focus: false, hideBlocked: false, showClosed: false };
+const collapsed = new Set();
+let selected;
+let projects = [];
 
-function text(tag, className, value) {
+function el(tag, className, value) {
   const node = document.createElement(tag);
-  node.className = className;
-  node.textContent = value;
+  if (className) node.className = className;
+  if (value !== undefined) node.textContent = value;
   return node;
 }
 
-async function render() {
-  const projects = await (await fetch("/api/projects")).json();
-  root.replaceChildren();
-  if (projects.length === 0) root.append(text("p", "", "No projects. Run: workbay project add <path>"));
-  for (const project of projects) {
-    const section = document.createElement("section");
-    section.dataset.project = project.name;
-    section.append(text("h2", "project", project.name));
-    if (project.configError) section.append(text("p", "error config-error", "Config broken, running last good version: " + project.configError));
-    if (project.error) section.append(text("p", "error", project.error));
-    for (const ticket of project.tickets) {
-      const row = document.createElement("div");
-      row.className = "ticket";
-      row.append(text("span", "id", "#" + ticket.id), text("span", "title", ticket.title), text("span", "stage", ticket.stage));
-      section.append(row);
-    }
-    root.append(section);
+/** The project's own color: the only color in the tree that is not a stage's. */
+function colorOf(name) {
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.codePointAt(0)) % 360;
+  return "hsl(" + hash + " 55% 40%)";
+}
+
+function ageOf(updatedAt) {
+  const minutes = Math.max(0, (Date.now() - Date.parse(updatedAt)) / 60000);
+  if (minutes < 60) return Math.floor(minutes) + "m";
+  if (minutes < 60 * 24) return Math.floor(minutes / 60) + "h";
+  return Math.floor(minutes / 60 / 24) + "d";
+}
+
+function renderProject(project) {
+  const byId = new Map(project.tickets.map((ticket) => [ticket.id, ticket]));
+  // A blocker the tracker did not list still blocks: only a closed one lets the ticket go.
+  const openBlockers = (ticket) => ticket.blockedBy.filter((id) => byId.get(id)?.state !== "closed");
+  const focused = new Set();
+  for (const ticket of project.tickets) {
+    if (ticket.substate === undefined) continue;
+    for (let link = ticket; link !== undefined; link = byId.get(link.parent)) focused.add(link.id);
   }
+  const key = (ticket) => project.name + "#" + ticket.id;
+
+  function nodeOf(ticket) {
+    const wrap = el("div", "branch");
+    const blockers = openBlockers(ticket);
+    const hidden = (ticket.state === "closed" && !filters.showClosed) || (filters.hideBlocked && blockers.length > 0);
+    const children = ticket.children.map((id) => byId.get(id)).filter((child) => child !== undefined);
+    if (hidden && children.length === 0) return wrap;
+
+    const row = el("div", "node");
+    row.dataset.id = ticket.id;
+    if (blockers.length > 0) row.classList.add("blocked");
+    if (key(ticket) === selected) row.classList.add("sel");
+    if (filters.focus && !focused.has(ticket.id)) row.classList.add("dim");
+    if (blockers.length > 0) row.append(el("span", "edge"));
+    const open = !collapsed.has(key(ticket));
+    const toggle = el("span", "tog", children.length > 0 ? (open ? "▾" : "▸") : "");
+    const title = el("span", "title");
+    const meta = el("span", "meta");
+    const stage = el("span", "pill stage s-" + ticket.stage.replace(/[^a-z0-9-]/gi, "-"), ticket.stage);
+    meta.append(stage);
+    for (const label of ticket.labels) {
+      if (label === ticket.stage || label.endsWith(":" + ticket.stage)) continue;
+      meta.append(el("span", "pill label", label));
+    }
+    if (ticket.substate !== undefined) meta.append(el("span", "pill substate", ticket.substate));
+    for (const id of blockers) meta.append(el("span", "pill blocker", "⛔ #" + id));
+    if (ticket.blocking.length > 0) meta.append(el("span", "pill blocks", "blocks " + ticket.blocking.map((id) => "#" + id).join(", ")));
+    for (const assignee of ticket.assignees) meta.append(el("span", "pill assignee", "👤 " + assignee));
+    if (ticket.followUpOf !== undefined) meta.append(el("span", "pill follow-up", "follow-up of #" + ticket.followUpOf));
+    meta.append(el("span", "pill age", ageOf(ticket.updatedAt)));
+    title.append(el("span", "t", ticket.title), meta);
+    row.append(toggle, el("span", "num", "#" + ticket.id), title);
+    row.addEventListener("click", (event) => {
+      if (event.target === toggle && children.length > 0) {
+        if (open) collapsed.add(key(ticket));
+        else collapsed.delete(key(ticket));
+      } else {
+        selected = selected === key(ticket) ? undefined : key(ticket);
+      }
+      draw();
+    });
+    wrap.append(row);
+
+    if (key(ticket) === selected) {
+      // The workflow defines no stage actions yet; the bar keeps its place and height for them.
+      const bar = el("div", "actbar");
+      bar.append(el("span", "none", "No actions in this stage"), el("span", "hint", ticket.stage));
+      wrap.append(bar);
+    }
+    if (children.length > 0 && open) {
+      const kids = el("div", "kids");
+      for (const child of children) kids.append(nodeOf(child));
+      wrap.append(kids);
+    }
+    return wrap;
+  }
+
+  const section = el("section", "proj");
+  section.dataset.project = project.name;
+  const heading = el("h2");
+  const dot = el("span", "dot");
+  dot.style.background = colorOf(project.name);
+  const openCount = project.tickets.filter((ticket) => ticket.state === "open").length;
+  heading.append(dot, el("span", "name", project.name), el("span", "count", openCount + " open"));
+  section.append(heading);
+  if (project.configError) section.append(el("p", "error config-error", "Config broken, running last good version: " + project.configError));
+  if (project.error) section.append(el("p", "error", project.error));
+  // A ticket whose parent the tracker did not list is a root, so nothing drops out of the tree.
+  for (const ticket of project.tickets) if (!byId.has(ticket.parent)) section.append(nodeOf(ticket));
+  return section;
+}
+
+function draw() {
+  root.replaceChildren();
+  if (projects.length === 0) root.append(el("p", "", "No projects. Run: workbay project add <path>"));
+  for (const project of projects) root.append(renderProject(project));
+}
+
+async function load() {
+  projects = await (await fetch("/api/projects")).json();
+  draw();
+}
+
+for (const [id, name] of [["focus", "focus"], ["hide-blocked", "hideBlocked"], ["show-closed", "showClosed"]]) {
+  const button = document.getElementById(id);
+  button.addEventListener("click", () => {
+    filters[name] = !filters[name];
+    button.classList.toggle("on", filters[name]);
+    draw();
+  });
 }
 
 function listen() {
   const socket = new WebSocket("ws://" + location.host + "/api/events");
-  socket.onmessage = render;
+  socket.onmessage = load;
   socket.onclose = () => setTimeout(listen, 1000);
 }
 
-render();
+load();
 listen();
 </script>
 </body>
