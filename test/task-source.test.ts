@@ -7,14 +7,17 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { UnsupportedCapability, type TaskSource } from "../src/source.ts";
 import { beads, type BdIssue } from "../src/sources/beads.ts";
+import { github, GithubCapabilityError, type GhIssue } from "../src/sources/github.ts";
 import { localMd } from "../src/sources/local-md.ts";
 import { memory } from "../src/sources/memory.ts";
 import { fakeBd } from "./fake-bd.ts";
+import { fakeGh } from "./fake-gh.ts";
 
 const adapters: Record<string, () => Promise<TaskSource>> = {
   memory: async () => memory(),
   "local-md": async () => localMd({ dir: join(await mkdtemp(join(tmpdir(), "workbay-tickets-")), "tickets") }),
   beads: async () => beads({ run: fakeBd().run }),
+  github: async () => github({ repo: "acme/app", run: fakeGh().run }),
 };
 
 for (const [name, makeSource] of Object.entries(adapters)) {
@@ -135,3 +138,94 @@ test("beads reads the relations and comments of a bd show fixture", async () => 
     },
   );
 });
+
+const githubFixture = async () =>
+  JSON.parse(await readFile(new URL("./fixtures/github/view.json", import.meta.url), "utf8")) as GhIssue;
+
+test("github lists tickets with the cheap gh issue list and loads relations only in view", async () => {
+  const { run, calls } = fakeGh([await githubFixture()]);
+  const source = github({ repo: "acme/app", run });
+
+  const [listed] = await source.list();
+
+  assert.deepEqual(calls, [
+    ["issue", "list", "--state", "all", "--limit", "1000", "--json", "number,title,labels,state,assignees,updatedAt", "--repo", "acme/app"],
+  ]);
+  assert.equal((await source.view("12")).changeKey, listed?.changeKey);
+  assert.deepEqual(calls[1], [
+    "issue",
+    "view",
+    "12",
+    "--json",
+    "number,title,labels,state,assignees,updatedAt,body,parent,subIssues,blockedBy,blocking,comments",
+    "--repo",
+    "acme/app",
+  ]);
+});
+
+test("github reads the relations of a gh issue view fixture and drops closed blockers", async () => {
+  const source = github({ repo: "acme/app", run: fakeGh([await githubFixture()]).run });
+
+  const ticket = await source.view("12");
+
+  assert.deepEqual(
+    { ...ticket, changeKey: "-" },
+    {
+      id: "12",
+      title: "Port the parser",
+      state: "open",
+      labels: ["ready-for-agent"],
+      assignees: ["alice"],
+      updatedAt: "2026-12-01T09:30:00Z",
+      changeKey: "-",
+      body: "Move it over.",
+      parent: "2",
+      children: ["13"],
+      blockedBy: ["7"],
+      blocking: ["14"],
+      comments: [{ author: "bob", body: "On it.", createdAt: "2026-12-01T09:00:00Z" }],
+    },
+  );
+});
+
+test("github writes through gh issue create --parent and gh issue edit", async () => {
+  const { run, calls } = fakeGh();
+  const source = github({ repo: "acme/app", run });
+  const prd = (await source.create({ title: "PRD", body: "" })).id;
+  calls.length = 0;
+
+  await source.create({ title: "Child", body: "b", labels: ["bug", "ui"], parent: prd });
+  await source.linkBlocker("2", "1");
+  await source.linkParent("1", "2");
+  await source.setLabels("2", ["ui", "ready"]);
+  await source.assign("2", ["alice"]);
+  await source.close("2");
+  await source.comment("2", "Done.");
+
+  const writes = calls.filter((args) => args[1] !== "view").map((args) => args.slice(0, -2));
+  assert.deepEqual(writes, [
+    ["issue", "create", "--title", "Child", "--body", "b", "--label", "bug", "--label", "ui", "--parent", "1"],
+    ["issue", "edit", "2", "--add-blocked-by", "1"],
+    ["issue", "edit", "1", "--parent", "2"],
+    ["issue", "edit", "2", "--remove-label", "bug", "--add-label", "ready"],
+    ["issue", "edit", "2", "--add-assignee", "alice"],
+    ["issue", "close", "2"],
+    ["issue", "comment", "2", "--body", "Done."],
+  ]);
+});
+
+for (const [stderr, reason] of [
+  ['Unknown JSON field: "subIssues"\nAvailable fields:\n  assignees', /gh is too old/],
+  ["HTTP 410: Issues are disabled for this repo (https://api.github.com/graphql)", /issues are disabled/],
+] as const) {
+  test(`github turns "${stderr.split("\n")[0]}" into a capability error`, async () => {
+    const source = github({
+      repo: "acme/app",
+      run: async () => {
+        throw new Error(`Command failed: gh issue view\n${stderr}`);
+      },
+    });
+
+    await assert.rejects(source.view("1"), (error) => error instanceof GithubCapabilityError && reason.test(error.message));
+  });
+}

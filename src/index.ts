@@ -5,3 +5,4 @@ export type { Capability, Comment, NewTicket, TaskSource, Ticket, TicketSummary 
 export { memory, type TicketInput } from "./sources/memory.ts";
 export { localMd } from "./sources/local-md.ts";
 export { beads } from "./sources/beads.ts";
+export { github, GithubCapabilityError } from "./sources/github.ts";
