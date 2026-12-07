@@ -650,14 +650,14 @@ export async function startDaemon(options: {
     return (state.store ??= new RunStore(state.project.path));
   }
 
-  /** The sessions and open questions of the project's SQLite; the sessions the last daemon left running died with it. */
+  /** The sessions, open questions, flags and loops of the project's SQLite; the sessions the last daemon left running died with it. */
   async function restoreSessions(state: ProjectState): Promise<void> {
     if (!existsSync(databaseOf(state.project.path))) return;
     const store = storeOf(state);
     store.closeOrphans(new Date().toISOString());
     for (const { ticket, ...question } of store.openQuestions()) state.questions.set(ticket, question);
-    for (const { ticket, flags, since } of store.flagged()) state.flagged.set(ticket, { flags, since });
-    for (const { ticket, fixRuns, since } of store.looping()) state.looping.set(ticket, { fixRuns, since });
+    for (const { ticket, ...flag } of store.flagged()) state.flagged.set(ticket, flag);
+    for (const { ticket, ...loop } of store.looping()) state.looping.set(ticket, loop);
     for (const { ticket, runs } of store.loopBases()) state.loopBase.set(ticket, runs);
     for (const row of store.sessions()) {
       if (sessions.has(row.id)) continue;
