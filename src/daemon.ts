@@ -825,11 +825,10 @@ export async function startDaemon(options: {
 
   /** The operator cleared a failure or a follow-up; a waiting session clears only when it gets input. */
   function dismiss(id: string): void {
-    const failed = [...projects.values()].find((state) => state.failures.delete(id));
-    if (failed === undefined) {
-      if (!id.startsWith("follow-up:")) throw new HttpError(404, `no item ${id} to dismiss`);
-      dismissed.add(id);
-    }
+    const failed = [...projects.values()].find((state) => state.failures.has(id));
+    if (failed !== undefined) failed.failures.delete(id);
+    else if (id.startsWith("follow-up:")) dismissed.add(id);
+    else throw new HttpError(404, `no item ${id} to dismiss`);
     broadcast({ type: "inbox-changed" });
   }
 
@@ -963,9 +962,16 @@ export async function startDaemon(options: {
       view.status = "failed";
       let message = (error as Error).message;
       // The worktree stays; the work the run left in it goes on its branch for the operator to pick up.
-      if (env !== undefined) await commitWip(env.path, run).catch((wip: unknown) => (message += `; the WIP commit failed: ${(wip as Error).message}`));
-      store.update(run, { status: "failed", ended_at: new Date().toISOString(), error: message });
-      addFailure(state, { id: `failure:${run}`, ticket: view.ticket, reason: message, since: new Date().toISOString() });
+      if (env !== undefined) {
+        try {
+          await commitWip(env.path, run);
+        } catch (wip) {
+          message += `; the WIP commit failed: ${(wip as Error).message}`;
+        }
+      }
+      const endedAt = new Date().toISOString();
+      store.update(run, { status: "failed", ended_at: endedAt, error: message });
+      addFailure(state, { id: `failure:${run}`, ticket: view.ticket, reason: message, since: endedAt });
       publish({ type: "run-end", run, status: "failed", error: message });
       return {};
     }
