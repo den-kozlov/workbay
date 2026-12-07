@@ -2,7 +2,7 @@
 
 Рабочее название проекта: **Workbay** (выбрано 2026-12-07; репозиторий `den-kozlov/workbay`, бинарь `workbay`, конфиг проекта `.workbay/`, общий каталог `~/.workbay/`). До этого в документах — «Software Factory» / `.factory/`.
 
-Статус: открыта 2026-12-06; все decision-тикеты закрыты 2026-12-07, W8 закрыт прототипом v1. Карта — индекс, не хранилище. Спецификация текущего оркестратора — `castle-keep-inventory.md`; результаты research — `research.md`; прототип дерева — `../prototypes/task-tree.html` (и артефакт «Workbay: task tree»). Следующий шаг: завести в трекере этого репозитория issue `wayfinder:map` из этой карты и вести дальше настоящим `/wayfinder`, затем `/to-spec` → `/to-tickets`.
+Статус: открыта 2026-12-06; все decision-тикеты закрыты 2026-12-07, W8 закрыт прототипом v1. Карта — индекс, не хранилище. Спецификация текущего оркестратора — `castle-keep-inventory.md`; результаты research — `research.md`; прототип дерева — `../prototypes/task-tree.html` (и артефакт «Workbay: task tree»). **Каноническая карта — issue [Wayfinder: Workbay](https://github.com/den-kozlov/workbay/issues/1) (`wayfinder:map`, заведена 2026-12-07).** Этот файл хранит детали решений D0–D23 (разделы «Резолюция W…»); новые решения записывают дочерними issues карты. Следующий шаг: `/to-spec` → `/to-tickets`.
 
 ## Destination
 
