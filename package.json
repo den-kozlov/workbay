@@ -1,0 +1,22 @@
+{
+  "name": "workbay",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "sandcastle": "NODE_ENV=production castle-keep run",
+    "sandcastle:update": "npm install -D castle-keep@latest && (git diff --quiet package.json package-lock.json || git commit -m 'chore(sandcastle): castle-keep latest' package.json package-lock.json)",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@ai-hero/sandcastle": "^0.12.0",
+    "castle-keep": "^0.1.2",
+    "ink": "^8.0.0",
+    "react": "^19.3.1",
+    "tsx": "^4.23.15",
+    "zod": "^4.6.7"
+  }
+}
