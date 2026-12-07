@@ -44,6 +44,12 @@ export type HeaderElement =
   | { kind: "text"; text: string }
   | { kind: "badge"; text: string; level: "ok" | "warn" | "error" };
 
+/** The header elements of one plugin. */
+export interface PluginHeader {
+  plugin: string;
+  elements: HeaderElement[];
+}
+
 export interface Plugin {
   name: string;
   preStart?(input: PreStartInput): StartChanges | undefined | Promise<StartChanges | undefined>;
@@ -51,9 +57,12 @@ export interface Plugin {
   header?(): HeaderElement[] | Promise<HeaderElement[]>;
 }
 
-/** The start options after every plugin's preStart, in plugin order, and the last note. */
-export async function applyPreStart(plugins: Plugin[], input: PreStartInput): Promise<StartOptions & { note?: string }> {
-  let options: StartOptions & { note?: string } = input.proposed;
+/** The start options after every plugin's preStart, and the last plugin's note. */
+export type PreStartResult = StartOptions & { note?: string };
+
+/** Applies each plugin's preStart in plugin order. */
+export async function applyPreStart(plugins: Plugin[], input: PreStartInput): Promise<PreStartResult> {
+  let options: PreStartResult = input.proposed;
   for (const plugin of plugins) {
     const changes = await plugin.preStart?.({ ...input, proposed: options });
     if (changes === undefined) continue;
@@ -74,4 +83,10 @@ export async function emitLifecycle<Event extends LifecycleEvent>(plugins: Plugi
     }
   }
   return errors;
+}
+
+/** The header elements of each plugin that has a header, in plugin order. */
+export function pluginHeaders(plugins: Plugin[]): Promise<PluginHeader[]> {
+  const withHeader = plugins.filter((plugin) => plugin.header !== undefined);
+  return Promise.all(withHeader.map(async (plugin) => ({ plugin: plugin.name, elements: await plugin.header!() })));
 }

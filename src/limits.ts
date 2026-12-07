@@ -55,23 +55,27 @@ export function limitedRunner(runner: AgentRunner, gate: LimitGate): AgentRunner
   return {
     async run(run: AgentRun) {
       while (!gate.stopped()) {
-        let ms: number | undefined;
-        let reason: string;
-        try {
-          const windows = await gate.source();
-          gate.read?.(windows);
-          ms = windows === undefined ? undefined : limitWait(windows, Date.now(), gate.marginMs);
-          reason = windows === undefined ? "" : `5h ${windows.fiveHour.percent.toFixed(0)}%, 7d ${windows.sevenDay.percent.toFixed(0)}%`;
-        } catch (error) {
-          ms = unknownResetWaitMs;
-          reason = `limit data unavailable: ${(error as Error).message}`;
-        }
-        if (ms === undefined) break;
-        await gate.wait(ms, reason);
+        const wait = await nextWait(gate);
+        if (wait === undefined) break;
+        await gate.wait(wait.ms, wait.reason);
       }
       return runner.run(run);
     },
   };
+}
+
+/** One reading of the windows: how long a new agent waits and why, or undefined when it may start now. */
+async function nextWait(gate: LimitGate): Promise<{ ms: number; reason: string } | undefined> {
+  try {
+    const windows = await gate.source();
+    gate.read?.(windows);
+    if (windows === undefined) return undefined;
+    const ms = limitWait(windows, Date.now(), gate.marginMs);
+    if (ms === undefined) return undefined;
+    return { ms, reason: `5h ${windows.fiveHour.percent.toFixed(0)}%, 7d ${windows.sevenDay.percent.toFixed(0)}%` };
+  } catch (error) {
+    return { ms: unknownResetWaitMs, reason: `limit data unavailable: ${(error as Error).message}` };
+  }
 }
 
 const usageCacheMs = 60_000;
