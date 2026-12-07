@@ -100,10 +100,12 @@ function renderProject(project) {
 
     const row = el("div", "node");
     row.dataset.id = ticket.id;
-    if (blockers.length > 0) row.classList.add("blocked");
+    if (blockers.length > 0) {
+      row.classList.add("blocked");
+      row.append(el("span", "edge"));
+    }
     if (key(ticket) === selected) row.classList.add("sel");
     if (filters.focus && !focused.has(ticket.id)) row.classList.add("dim");
-    if (blockers.length > 0) row.append(el("span", "edge"));
     const open = !collapsed.has(key(ticket));
     const toggle = el("span", "tog", children.length > 0 ? (open ? "▾" : "▸") : "");
     const title = el("span", "title");
