@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { WebSocket } from "ws";
 import type { AgentRun, AgentRunner } from "../src/agent-runner.ts";
 import { startDaemon, type Daemon } from "../src/daemon.ts";
 import type { InboxSection } from "../src/inbox.ts";
@@ -142,13 +143,24 @@ async function addProject(name: string): Promise<void> {
 }
 
 async function runTo(ticket: string): Promise<void> {
-  await fetch(`${daemon.url}/api/projects/lambda/runs`, { method: "POST", body: JSON.stringify({ ticket }) });
-  for (let tries = 0; tries < 500; tries++) {
-    const active = (await (await fetch(`${daemon.url}/api/runs`)).json()) as unknown[];
-    if (active.length === 0) return;
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  const socket = new WebSocket(`${daemon.url.replace("http", "ws")}/api/events`);
+  try {
+    const ends = new Map<string, () => void>();
+    const ended = new Set<string>();
+    socket.on("message", (data) => {
+      const message = JSON.parse(String(data));
+      if (message.type !== "run-event" || message.event.type !== "run-end") return;
+      ended.add(message.event.run);
+      ends.get(message.event.run)?.();
+    });
+    await new Promise((resolve) => socket.on("open", resolve));
+    const response = await fetch(`${daemon.url}/api/projects/lambda/runs`, { method: "POST", body: JSON.stringify({ ticket }) });
+    assert.equal(response.status, 202);
+    const { id } = (await response.json()) as { id: string };
+    if (!ended.has(id)) await new Promise<void>((resolve) => ends.set(id, resolve));
+  } finally {
+    socket.close();
   }
-  throw new Error("the run did not end");
 }
 
 before(async () => {
