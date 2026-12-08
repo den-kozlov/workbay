@@ -4,11 +4,5 @@
 # macOS Finder metadata
 .DS_Store
 
-# castle-keep: secrets, logs, worktrees and the run lock stay local.
-.sandcastle/.env
-.sandcastle/logs/
-.sandcastle/worktrees/
-.sandcastle/run.pid
-
 # npm
 node_modules/

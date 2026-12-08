@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "workbay": "file:/Users/denis.kozlov/projects/workbay-stable/"
+  }
+}

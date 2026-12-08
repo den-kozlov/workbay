@@ -1,22 +1,17 @@
 # TASK
 
-Review the changes on branch `{{BRANCH}}` and improve their clarity,
+Review the changes on the branch of this worktree and improve their clarity,
 consistency and maintainability while keeping the behaviour exact.
 
 # CONTEXT
 
-## Branch diff
-
-!`git diff {{TARGET_BRANCH}}...{{BRANCH}}`
-
-## Commits on this branch
-
-!`git log {{TARGET_BRANCH}}..{{BRANCH}} --oneline`
+Read the diff and the commits of this branch first:
+`git diff $(git merge-base main HEAD)` and `git log $(git merge-base main HEAD)..HEAD --oneline`.
 
 # REVIEW PROCESS
 
-1. **Understand the change.** Read the diff and the commits. Read task #{{TASK_ID}}
-   with its comments for what was asked: `npm exec castle-keep -- task view {{TASK_ID}}`;
+1. **Understand the change.** Read the diff and the commits. Read task #{{TICKET}}
+   with its comments for what was asked: `workbay task view {{TICKET}}`;
    it names the parent, the PRD; read it the same way when there is one.
 
 2. **Check the architecture first.** Judge the shape of the solution before its
@@ -27,7 +22,7 @@ consistency and maintainability while keeping the behaviour exact.
 
    Block only for a wrong shape, not for a detail you can fix. When the shape is
    wrong, **do not rewrite it**: the design belongs to a human. Instead:
-   - Comment on the task: `npm exec castle-keep -- task comment {{TASK_ID}} --body-file <file>`. Name the wrong shape, the decision or seam it breaks, and the shape you propose, with file paths.
+   - Comment on the task: `workbay task comment {{TICKET}} --body-file <file>`. Name the wrong shape, the decision or seam it breaks, and the shape you propose, with file paths.
    - Touch no code and commit nothing. The harness hands the task to a human; do not change its state yourself.
    - End with the verdict `blocked` (see OUTPUT).
 
@@ -45,17 +40,16 @@ consistency and maintainability while keeping the behaviour exact.
 5. **Keep balance.** Do not simplify so far that clarity drops, a helpful
    abstraction goes, or too many concerns merge into one function.
 
-6. **Apply the project standards** of @.sandcastle/CODING_STANDARDS.md.
+6. **Apply the project standards** of `.workbay/CODING_STANDARDS.md`.
 
 7. **Preserve functionality.** Change how the code does it, never what it does.
 
 8. **Check what is left for others.** A comment is not read until a human opens
    the task. When a comment leaves work for a human or a later agent and no
-   follow-up task carries it, file one: `npm exec castle-keep -- task create --title "<title>" --state <state> --body-file <file> --follow-up-of {{TASK_ID}}`
-   (add `--parent <prd>` when the task has a parent), state `needs-human` (only
-   the human can do it), `ready`, or `needs-triage` (a new problem the task did
-   not ask about). The body says what to do and how to tell it is done. When it
-   waits for an open task: `npm exec castle-keep -- task block <new> <n>`.
+   follow-up task carries it, file one: `workbay task create --title "<title>" --body-file <file> --follow-up-of {{TICKET}}`
+   (add `--parent <prd>` when the task has a parent). It goes to triage; say in
+   its body whether only the human can do it or an agent can. The body says what to do and how to tell it is done. When it
+   waits for an open task: `workbay task block <new> <n>`.
 
 9. **Check the ticked criteria.** The implementer ticks (`- [x]`) each criterion it
    checked and lists the proof of each in its comment. For each ticked criterion
@@ -63,9 +57,9 @@ consistency and maintainability while keeping the behaviour exact.
    the comment, the code does it. Untick (`- [x]` to `- [ ]`) a criterion whose
    proof fails or is missing, and name it with the reason in one comment. Tick
    one only when you checked it yourself. Edit the body as the implementer
-   does: read it fresh (`npm exec castle-keep -- task view {{TASK_ID}} --json`,
+   does: read it fresh (`workbay task view {{TICKET}} --json`,
    the `body` into a file), change only the checkbox marks,
-   `npm exec castle-keep -- task edit {{TASK_ID}} --body-file <file>`. A
+   `workbay task edit {{TICKET}} --body-file <file>`. A
    criterion unticked and with no follow-up task (` → #N`) is work left: file
    the follow-up as in step 8.
 
@@ -76,7 +70,7 @@ When you find improvements:
 1. Make the changes on this branch.
 2. Run the checks:
 
-{{CHECKS}}
+{{GATES}}
 
 3. Commit, describing the refinements.
 

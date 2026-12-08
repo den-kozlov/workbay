@@ -14,7 +14,7 @@ your project here: layout, language, testing, commits.
 
 - A behaviour change comes with a test. A bug fix starts with a test that fails.
 - Name a test for the behaviour it proves, not for the function it calls.
-- The gates are the `gates` of `.sandcastle/config.json`; all must pass before a commit.
+- The gates are the `gates` of `.workbay/workflow.ts`; all must pass before a commit.
 
 ## Commits
 
